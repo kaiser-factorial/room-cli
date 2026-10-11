@@ -24,7 +24,7 @@ export interface Block {
 }
 
 export type ThoughtMode = "brief" | "full" | "off";
-const THOUGHT_BRIEF = 110;
+export const THOUGHT_BRIEF = 110;
 
 export interface Ask {
   req: PermissionRequestView;
@@ -47,10 +47,14 @@ export class TuiStore extends EventEmitter {
   readonly doing = new Map<string, string>();
   readonly asks: Ask[] = [];
   readonly tools = new ToolView();
-  thoughts: ThoughtMode = "brief";
+  private thoughtMode: ThoughtMode = "brief";
   private nextId = 1;
-  /** Brief thinking already shown for a seat's current run. */
-  private readonly thoughtShown = new Set<string>();
+
+  get thoughts(): ThoughtMode { return this.thoughtMode; }
+  set thoughts(mode: ThoughtMode) {
+    this.thoughtMode = mode;
+    this.changed();
+  }
 
   private changed(): void {
     this.emit("change");
@@ -97,7 +101,6 @@ export class TuiStore extends EventEmitter {
       b = this.block("seat", [], seat, bg);
       this.live.set(key, b);
     }
-    if (ev.type !== "thought") this.thoughtShown.delete(key);
     switch (ev.type) {
       case "text": {
         const last = b!.parts.at(-1);
@@ -109,17 +112,11 @@ export class TuiStore extends EventEmitter {
       }
       case "thought": {
         this.doing.set(seat, bg ? "thinking (bg)" : "thinking…");
-        if (this.thoughts === "off") break;
         const text = sanitizeForTerminal(ev.text);
         const last = b!.parts.at(-1);
-        if (last?.type === "thought") {
-          if (this.thoughts === "full" || !this.thoughtShown.has(key)) last.text += text;
-        } else b!.parts.push({ type: "thought", text });
-        const cur = b!.parts.at(-1) as { type: "thought"; text: string };
-        if (this.thoughts === "brief" && cur.text.length >= THOUGHT_BRIEF) {
-          cur.text = flat(cur.text, THOUGHT_BRIEF);
-          this.thoughtShown.add(key);
-        }
+        // Keep every chunk. Brief/off are display choices; Ctrl+E can inspect the full trace.
+        if (last?.type === "thought") last.text += text;
+        else b!.parts.push({ type: "thought", text });
         break;
       }
       case "tool_call":
@@ -131,7 +128,6 @@ export class TuiStore extends EventEmitter {
       case "stop": {
         if (b) {
           for (const line of this.tools.unfinished(seat)) b.parts.push({ type: "tool", line });
-          for (const p of b.parts) if (p.type === "thought" && this.thoughts === "brief") p.text = flat(p.text, THOUGHT_BRIEF);
           this.live.delete(key);
           if (b.parts.some((p) => p.type !== "text" || p.text.trim())) this.finished.push(b);
         }

@@ -5,10 +5,11 @@
  * bar with what every seat is doing, and the input, or a seat's question.
  */
 import { Box, Static, Text, useInput } from "ink";
-import TextInput from "ink-text-input";
 import { useEffect, useState } from "react";
-import type { Block, Part, TuiStore } from "./store.js";
+import { THOUGHT_BRIEF, type Block, type Part, type ThoughtMode, type TuiStore } from "./store.js";
 import { renderMarkdown } from "../markdown.js";
+import { InputText, RoomInput } from "./input.js";
+import { ThoughtView } from "./thoughts.js";
 
 export interface SeatChip {
   name: string;
@@ -32,31 +33,36 @@ export interface AppProps {
 
 const colourOf = (chip?: SeatChip) => (chip?.colour !== undefined ? `ansi256(${chip.colour})` : "cyan");
 
-function PartView({ part }: { part: Part }) {
+function PartView({ part, thoughts = "brief" }: { part: Part; thoughts?: ThoughtMode }) {
   if (part.type === "tool") return <Text dimColor>{part.line}</Text>;
-  if (part.type === "thought") return <Text dimColor italic>{`thinking: ${part.text.replace(/\s+/g, " ").trim()}`}</Text>;
+  if (part.type === "thought") {
+    if (thoughts === "off") return null;
+    const flat = part.text.replace(/\s+/g, " ").trim();
+    const text = thoughts === "full" ? part.text.trimEnd() : flat.length > THOUGHT_BRIEF ? `${flat.slice(0, THOUGHT_BRIEF - 1)}…` : flat;
+    return <Text dimColor italic>{`thinking: ${text}`}</Text>;
+  }
   return <Text>{renderMarkdown(part.text.replace(/\n+$/, ""))}</Text>;
 }
 
 /** Only the last `max` lines of a growing block, so a long reply does not push the input off screen. */
 function tail(parts: Part[], max: number): { parts: Part[]; hidden: number } {
-  const lines = parts.map((p) => (p.type === "text" ? p.text.split("\n").length : 1));
+  const lines = parts.map((p) => (p.type !== "tool" ? p.text.split("\n").length : 1));
   let total = 0;
   let from = parts.length;
   while (from > 0 && total + lines[from - 1] <= max) total += lines[--from];
   if (from === parts.length && parts.length) {
     // One part longer than the window: show its end.
     const last = parts.at(-1)!;
-    if (last.type === "text") {
+    if (last.type !== "tool") {
       const all = last.text.split("\n");
-      return { parts: [{ type: "text", text: all.slice(-max).join("\n") }], hidden: all.length - max + parts.length - 1 };
+      return { parts: [{ type: last.type, text: all.slice(-max).join("\n") }], hidden: all.length - max + parts.length - 1 };
     }
   }
   const hidden = lines.slice(0, from).reduce((a, b) => a + b, 0);
   return { parts: parts.slice(from), hidden };
 }
 
-export function BlockView({ block, chip, human, live, maxLines }: { block: Block; chip?: SeatChip; human: string; live?: boolean; maxLines?: number }) {
+export function BlockView({ block, chip, human, live, maxLines, thoughts = "brief", chips = [] }: { block: Block; chip?: SeatChip; human: string; live?: boolean; maxLines?: number; thoughts?: ThoughtMode; chips?: SeatChip[] }) {
   if (block.kind === "status") return <Text dimColor>{`  [room] ${(block.parts[0] as { text: string }).text}`}</Text>;
   if (block.kind === "info") {
     return (
@@ -71,11 +77,17 @@ export function BlockView({ block, chip, human, live, maxLines }: { block: Block
     return (
       <Box marginTop={1}>
         <Text bold>{`${human}> `}</Text>
-        <Text>{(block.parts[0] as { text: string }).text}</Text>
+        <InputText value={(block.parts[0] as { text: string }).text} members={chips} />
       </Box>
     );
   }
-  const shown = live && maxLines ? tail(block.parts, maxLines) : { parts: block.parts, hidden: 0 };
+  const parts = block.parts.flatMap((p): Part[] => {
+    if (p.type !== "thought") return [p];
+    if (thoughts === "off") return [];
+    return [{ ...p, text: thoughts === "brief" ? p.text.replace(/\s+/g, " ").trim() : p.text }];
+  });
+  if (!parts.length) return null;
+  const shown = live && maxLines ? tail(parts, maxLines) : { parts, hidden: 0 };
   const colour = colourOf(chip);
   return (
     <Box
@@ -98,7 +110,7 @@ export function BlockView({ block, chip, human, live, maxLines }: { block: Block
       </Text>
       {shown.hidden > 0 ? <Text dimColor>{`  ⋮ ${shown.hidden} more lines above`}</Text> : null}
       {shown.parts.map((p, i) => (
-        <PartView key={i} part={p} />
+        <PartView key={i} part={p} thoughts={thoughts} />
       ))}
     </Box>
   );
@@ -132,8 +144,8 @@ function StatusBar({ chips, doing, flags, room }: { chips: SeatChip[]; doing: Ma
 
 function QuestionBar({ store, chips }: { store: TuiStore; chips: SeatChip[] }) {
   const ask = store.asks[0];
-  useInput((input) => {
-    if (!ask) return;
+  useInput((input, key) => {
+    if (!ask || key.ctrl || key.meta) return;
     const choice = ({ a: "allow", A: "allow_always", d: "deny", c: "cancel" } as const)[input as "a" | "A" | "d" | "c"];
     if (choice) ask.resolve(choice);
   });
@@ -162,6 +174,10 @@ function QuestionBar({ store, chips }: { store: TuiStore; chips: SeatChip[] }) {
 export function App({ store, human, room, seats, flags, onSubmit, liveLines = 14 }: AppProps) {
   const [, setTick] = useState(0);
   const [value, setValue] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  useInput((input, key) => {
+    if (key.ctrl && input === "e") setExpanded((v) => !v);
+  });
   useEffect(() => {
     const redraw = () => setTick((t) => t + 1);
     store.on("change", redraw);
@@ -175,25 +191,24 @@ export function App({ store, human, room, seats, flags, onSubmit, liveLines = 14
   return (
     <>
       <Static items={[...store.finished]}>
-        {(b) => <BlockView key={b.id} block={b} chip={chipOf(b)} human={human} />}
+        {(b) => <BlockView key={b.id} block={b} chip={chipOf(b)} chips={chips} human={human} thoughts={store.thoughts} />}
       </Static>
-      {[...store.live.values()].map((b) => (
-        <BlockView key={b.id} block={b} chip={chipOf(b)} human={human} live maxLines={liveLines} />
+      {expanded && !asking ? <ThoughtView store={store} members={chips} /> : [...store.live.values()].map((b) => (
+        <BlockView key={b.id} block={b} chip={chipOf(b)} human={human} live maxLines={liveLines} thoughts={store.thoughts} />
       ))}
       <StatusBar chips={chips} doing={store.doing} flags={flags()} room={room} />
       {asking ? (
         <QuestionBar store={store} chips={chips} />
       ) : (
-        <Box>
-          <Text bold>{`${human}> `}</Text>
-          <TextInput
+        <Box flexDirection="column">
+          <RoomInput
             value={value}
             onChange={setValue}
-            onSubmit={(text) => {
-              setValue("");
-              onSubmit(text);
-            }}
+            onSubmit={onSubmit}
+            members={chips}
+            human={human}
           />
+          <Text dimColor>{`/ commands · Ctrl+E ${expanded ? "collapse" : "expand"} thinking`}</Text>
         </Box>
       )}
     </>

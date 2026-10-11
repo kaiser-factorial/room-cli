@@ -6,26 +6,51 @@
 import { roleList } from "./preamble.js";
 import type { Room } from "./room.js";
 
-export const COMMAND_HELP = `  /seats                 seats, modes, and what is queued
-  /parallel, /sequential room mode: all seats answer at once, or in turn
-  /role <seat> [id|none]  give a seat a role from the web app's presets (/role alone lists them)
-  /cap [n|+n|off]        seat-to-seat wakes per thread before the room pauses it (+n lets a paused thread go on)
-  /mod [off|you|auto|<model>]  who decides when a limit trips: an OpenRouter model (falls back to you), you, or nobody
-  /wake all|last         who an untagged message wakes: every idle seat (default), or whoever spoke last
-  /auto [on|off]         tool calls run without asking, except deny and ask rules
-  /mode <seat> [id]      show or set a seat's session mode
-  /unbench <seat>        bring back a seat benched after failing (so does @seat)
-  /sync                  bring the room's landed work into your branch (fast-forward; your checkout is never switched)
-  /check [cmd|off]       a command that must pass in a seat's desk before its work lands (e.g. pnpm typecheck && pnpm test)
-  /mute <seat>, /unmute   untagged messages and @all skip a muted seat; @seat still wakes it
-  /land <seat> [--force]           merge a seat's desk into the trunk now (seats land their own with [land])
-  /context               each seat's context use, as its harness reports it
-  /compact <seat> [focus]  compact a seat's context (keeping what the focus names); /cmd <seat> /<command> runs any of its own commands
-  /bg <seat> <task>      the seat works on it in its desk while the room goes on
-  /stop <seat>           cancel a seat's background work
-  /perm <seat>           show a seat's policy
-  /perm <seat> allow|ask|deny <pattern>   add a rule (kind like edit, or title glob like "Write *")
-  /unperm <seat> <pattern>                remove a rule`;
+export interface SlashCommand {
+  name: string;
+  args?: string;
+  description: string;
+  aliases?: string[];
+}
+
+/** Shared by help and the TUI's command picker. */
+export const ROOM_COMMANDS: SlashCommand[] = [
+  { name: "/parallel", description: "All queued seats answer at once" },
+  { name: "/sequential", description: "Seats answer in turn" },
+  { name: "/seats", description: "Seats, session modes, and what is queued" },
+  { name: "/role", args: "<seat> [id|none]", description: "Show roles, or give a seat a role (/role alone lists them)" },
+  { name: "/cap", args: "[n|+n|off]", description: "Limit seat-to-seat wakes; +n releases held hand-offs" },
+  { name: "/mod", args: "[off|you|auto|<model>]", description: "Choose the moderator for room limits" },
+  { name: "/wake", args: "all|last", description: "Who an untagged message wakes: everyone or the last speaker" },
+  { name: "/auto", args: "[on|off]", description: "Auto-approve tool calls except deny and ask rules" },
+  { name: "/mode", args: "<seat> [id]", description: "Show or set a seat's session mode" },
+  { name: "/unbench", args: "<seat>", description: "Bring back a seat benched after failing" },
+  { name: "/sync", description: "Fast-forward your branch to the room's landed work" },
+  { name: "/check", args: "[command|off]", description: "Set a check that must pass before work lands" },
+  { name: "/mute", args: "<seat>", description: "Skip this seat on untagged messages and @all" },
+  { name: "/unmute", args: "<seat>", description: "Include this seat in untagged messages and @all again" },
+  { name: "/land", args: "<seat> [--force]", description: "Merge a seat's desk into the room trunk" },
+  { name: "/context", description: "Context use reported by each harness" },
+  { name: "/compact", args: "<seat> [focus]", description: "Compact a seat's context, keeping the named focus" },
+  { name: "/cmd", args: "<seat> [/<command>]", description: "List or run a harness's own commands" },
+  { name: "/bg", args: "<seat> <task>", description: "Send a seat to work in the background" },
+  { name: "/stop", args: "<seat>", description: "Cancel a seat's background work" },
+  { name: "/perm", args: "<seat> [allow|ask|deny <pattern>]", description: "Show a seat's policy or add a rule" },
+  { name: "/unperm", args: "<seat> <pattern>", description: "Remove a permission rule" },
+];
+
+export const INPUT_COMMANDS: SlashCommand[] = [
+  { name: "/help", description: "Show all built-in commands" },
+  { name: "/next", description: "Continue with no new message" },
+  { name: "/thoughts", args: "[brief|full|off]", description: "Show thinking as a short line, in full, or hide it" },
+  { name: "/show", args: "[n|seat]", description: "Show a tool call in full" },
+  { name: "/verbose", args: "[on|off]", description: "Show tool calls in full as they stream" },
+  { name: "/quit", aliases: ["/q"], description: "Close the room" },
+];
+
+export const SLASH_COMMANDS = [...ROOM_COMMANDS, ...INPUT_COMMANDS];
+export const commandHelp = (commands: SlashCommand[]) => commands.map((c) => `  ${[c.name, c.args].filter(Boolean).join(" ").padEnd(34)} ${c.description}`).join("\n");
+export const COMMAND_HELP = commandHelp(ROOM_COMMANDS);
 
 export async function runCommand(room: Room, text: string, out: (line: string) => void): Promise<void> {
   const [cmd, ...args] = text.trim().split(/\s+/);

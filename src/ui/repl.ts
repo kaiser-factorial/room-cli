@@ -9,7 +9,7 @@
 import { MarkdownLines } from "./markdown.js";
 import readline from "node:readline";
 import type { HumanChoice } from "../permissions.js";
-import { COMMAND_HELP, runCommand } from "../commands.js";
+import { COMMAND_HELP, INPUT_COMMANDS, commandHelp, runCommand } from "../commands.js";
 import type { Room, RoomUI } from "../room.js";
 import type { PermissionRequestView, SeatEvent, ToolContentView } from "../seat/types.js";
 import { seatColour } from "./colours.js";
@@ -23,11 +23,8 @@ export const HELP = `commands:
   <text>                 say something; every seat answers in order
   @seat <text>           say something to one seat (several: @a @b)
   <empty line> or /next  another round with no new message
-  /thoughts [brief|full|off]  seats' thinking: a line per stretch (default), all of it, or none
-  /show [n|seat]         a tool call in full: #n from its line, a seat's latest, or the latest
-  /verbose [on|off]      tool calls in full as they stream, or one line each (default)
 ${COMMAND_HELP}
-  /quit`;
+${commandHelp(INPUT_COMMANDS)}`;
 
 /**
  * Seat text goes to the terminal raw, so a seat could emit escape sequences

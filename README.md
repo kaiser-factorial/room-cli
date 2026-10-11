@@ -180,6 +180,16 @@ terminal UI built with Ink:
 - The input stays open while seats work; lines are sent in the order typed.
   A permission question replaces it with a boxed bar showing the change,
   answered with one key (a, A, d, c); more waiting are counted.
+- **Ctrl+E** opens or closes the expanded thinking view. It contains the
+  full thinking text the harness reported during this session, including
+  completed turns. **PgUp/PgDn** scroll through it; the view follows new
+  text when you are at the bottom. Brief display keeps its full text for
+  expansion, and your input draft stays in place.
+- Type **/** to browse built-in commands. The list filters as you type;
+  **↑↓** selects, **Tab** completes, and **Esc** dismisses it. Enter on a
+  partial command completes it; Enter on a complete command submits it.
+  Recognized commands turn **yellow**. Known **@mentions** use that member's
+  color, including custom roster colors and urgent `@name!` mentions.
 - Ctrl+C cancels the running round; a second Ctrl+C quits.
 - Same commands as the REPL, including `/show`, `/verbose`, `/thoughts`.
 
