@@ -1,6 +1,6 @@
 # room: handoff
 
-_Last updated 2026-09-26 (threads, step 1). Branch `feat/cli-room`, based on `feat/cli`._
+_Last updated 2026-09-27 (Hermes MCP setup fix). Branch `feat/cli-room`, based on `feat/cli`._
 
 Design doc (six phases, findings per phase): Claude Docs "Joint Session CLI
 Design", https://claude.ai/code/artifact/8624261e-8ed2-45ea-ad01-d8b06166e1e1
@@ -20,7 +20,7 @@ Design", https://claude.ai/code/artifact/8624261e-8ed2-45ea-ad01-d8b06166e1e1
 | 5 Ink TUI (`--tui`) | first version; REPL stays the default |
 | 6 desks: a worktree per seat, landing on the trunk | done, with `[land]`/`/land`, background turns, `/auto` |
 | threads step 1: event loop replaces rounds | done: wake rules, `@all`, `@seat!`, queue-at-end tags, `/cap`, `/wake`, echo pause |
-| threads step 2: room MCP server (`inbox`, `post`, `status`, `show`, `diff`) | done; HTTP for Claude, stdio bridge otherwise; not yet tried with a live harness |
+| threads step 2: room MCP server (`inbox`, `post`, `status`, `show`, `diff`) | done; HTTP for Claude, stdio bridge otherwise; live-tested with Hermes 2026-09-27 |
 | threads step 3: urgent interrupts polish, posting rate limits | done |
 | moderator: an OpenRouter model (or the human) decides when a limit trips | done; not tried against OpenRouter live |
 | menu (`room`): defaults, moderator key, skills & MCP sharing, past rooms, archive | done; checked in a pty |
@@ -40,6 +40,12 @@ restart that reattaches every seat. `test/acp-server.test.ts` spawns
 `room acp` with fake seats and drives it as an editor: streaming,
 permissions forwarded to the editor, cancel, session modes, load and
 resume in a new process, a seat failing to start.
+
+## Hermes MCP setup fix (2026-09-27)
+
+`room setup hermes` now works: `setupMcpOnly` uses `hermes mcp add room --command <cmd> --args <args>` instead of the generic `--` separator, and pipes a newline to stdin to accept the "Enable all tools?" prompt. Also installs the room skill to `~/.hermes/skills/room/`. Hermes seats were already in the default roster via `hermes acp`; the MCP registration was the missing piece for Hermes to *join* hosted rooms as a client.
+
+---
 
 ## Threads (step 1)
 

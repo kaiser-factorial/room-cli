@@ -362,14 +362,14 @@ program
 
 program
   .command("setup <harness>")
-  .description("Register `room mcp` with a harness (claude, grok, antigravity also get the ping hooks; codex, hermes the server only)")
+  .description("Register `room mcp` with a harness (claude, grok, antigravity also get the ping hooks; codex, hermes, pool the server only)")
   .option("--dry-run", "say what would change, change nothing")
   .action(async (harness: string, opts: { dryRun?: boolean }) => {
     if (harness === "claude") return setupClaude({ dryRun: opts.dryRun });
     if (harness === "grok") return setupGrok({ dryRun: opts.dryRun });
     if (harness === "antigravity" || harness === "agy") return setupAntigravity({ dryRun: opts.dryRun });
-    if (["codex", "hermes"].includes(harness)) return setupMcpOnly(harness, { dryRun: opts.dryRun });
-    throw new ConfigError(`setup knows claude, grok, antigravity, codex, and hermes; for another harness, register this stdio MCP server by hand: room mcp`);
+    if (["codex", "hermes", "pool"].includes(harness)) return setupMcpOnly(harness, { dryRun: opts.dryRun });
+    throw new ConfigError(`setup knows claude, grok, antigravity, codex, hermes, and pool; for another harness, register this stdio MCP server by hand: room mcp`);
   });
 
 program

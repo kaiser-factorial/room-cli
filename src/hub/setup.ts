@@ -3,7 +3,7 @@
  * add the room's hooks to ~/.claude/settings.json. Idempotent; the settings
  * file is backed up before it is changed, and nothing else in it is touched.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,6 +11,17 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
+
+/** Run a command, piping `input` to its stdin (for CLIs that prompt). */
+function runWithInput(cmd: string, args: string[], input: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ["pipe", "inherit", "inherit"] });
+    child.on("error", reject);
+    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}`))));
+    child.stdin.write(input);
+    child.stdin.end();
+  });
+}
 
 /** The node commands for the MCP server and the hook, by absolute path so PATH does not matter. */
 export function entryPoints(): { mcp: string[]; hook: string[] } {
@@ -73,18 +84,43 @@ export async function setupClaude(o: { home?: string; dryRun?: boolean; log?: (l
  * `mcp add`. No hooks yet: their sessions see "(n unread)" on their room
  * tool results rather than a ping. When the harness's CLI is not found or
  * refuses, the command to run by hand is printed instead.
+ *
+ * Hermes needs a different CLI shape than `harness mcp add name -- cmd args`:
+ * it wants `hermes mcp add name --command cmd --args arg1 arg2`, and it will
+ * prompt interactively to enable the discovered tools — so we pipe a newline
+ * to stdin (empty string → default Y) when registering, and tell the user to
+ * restart or `/reload-mcp`.
  */
 export async function setupMcpOnly(harness: string, o: { dryRun?: boolean; log?: (l: string) => void } = {}): Promise<void> {
   const log = o.log ?? ((l: string) => console.log(l));
   const { mcp } = entryPoints();
-  const add = [harness, "mcp", "add", "room", "--", ...mcp];
+  const add =
+    harness === "hermes"
+      ? [harness, "mcp", "add", "room", "--command", mcp[0], "--args", ...mcp.slice(1)]
+      : [harness, "mcp", "add", "room", "--", ...mcp];
   const line = add.map(quote).join(" ");
   if (o.dryRun) return log(`would run: ${line}`);
-  await run(add[0], add.slice(1)).then(
+  const register =
+    harness === "hermes"
+      ? // Hermes prompts to enable tools via input(); pipe a newline (empty
+        // string → default Y → enable all) so setup works without a TTY.
+        runWithInput(add[0], add.slice(1), "\n")
+      : run(add[0], add.slice(1));
+  await register.then(
     () => log(`registered the room MCP server with ${harness}`),
     (err: Error) => log(`could not register it (${err.message.split("\n")[0]}). Register this stdio MCP server with ${harness} yourself:\n  ${line}`),
   );
-  log(`${harness} has no room hooks yet: its sessions see "(n unread)" on room tool results, not a ping. Restart its sessions to pick up the server.`);
+  if (harness === "hermes") {
+    writeSkill(join(homedir(), ".hermes", "skills", "room"), log);
+    log(`${harness} has no room hooks yet: its sessions see "(n unread)" on room tool results, not a ping. Restart Hermes (or run /reload-mcp) to pick up the server.`);
+  } else if (harness === "pool") {
+    // Poolside reads skills from .poolside/skills/ per-repo; no global skills dir.
+    // The room skill is embedded in the MCP server tools' descriptions.
+    log(`${harness} has no room hooks yet: its sessions see "(n unread)" on room tool results, not a ping. Restart its sessions to pick up the server.`);
+    log(`Poolside note: the room server was added to ~/.config/poolside/settings.yaml. Use 'pool mcp list' to verify.`);
+  } else {
+    log(`${harness} has no room hooks yet: its sessions see "(n unread)" on room tool results, not a ping. Restart its sessions to pick up the server.`);
+  }
 }
 
 /** A `[mcp_servers.room]` table in a Grok or Codex config.toml, replacing an earlier one and leaving the rest of the file as it was. */
