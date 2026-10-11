@@ -13,7 +13,7 @@ import { findMcpServers, findSkills, frontmatter, harnessOf, readSkill, searchSk
 import { commitTurn, linkIgnored, MidMergeError } from "../src/git.js";
 import { archiveRoom, isRunning, listRooms, pruneRooms, readTranscript, recordRoom } from "../src/history.js";
 import { Room, type RoomUI } from "../src/room.js";
-import { applySecrets, loadSecrets, loadSettings, maskKey, saveOpenRouterKey, saveSettings } from "../src/settings.js";
+import { applySecrets, loadLastSetup, loadSecrets, loadSettings, maskKey, saveLastSetup, saveOpenRouterKey, saveSettings } from "../src/settings.js";
 import { Transcript } from "../src/transcript.js";
 import { Menu, type MenuContext, type MenuResult } from "../src/ui/menu/menu.js";
 import type { SeatConfig } from "../src/seat/types.js";
@@ -29,6 +29,22 @@ afterEach(() => {
 });
 
 describe("settings and secrets", () => {
+  it("keeps the last room setup independent of defaults, including roles and personas", () => {
+    const env = { ROOM_CONFIG_DIR: tmp("last-setup") } as NodeJS.ProcessEnv;
+    const defaults = { seats: ["claude"], human: "Ana", tui: true };
+    const last = { seats: ["claude", "grok"], roles: { grok: "critic" }, personas: { grok: "Check assumptions" }, cap: "off" as const, tui: false };
+    expect(loadLastSetup(env)).toBeUndefined();
+    saveSettings(defaults, env);
+    saveLastSetup(last, env);
+    expect(loadLastSetup(env)).toMatchObject(last);
+    expect(loadSettings(env)).toMatchObject(defaults);
+    saveSettings({ seats: ["grok"] }, env);
+    expect(loadLastSetup(env)).toMatchObject(last);
+    saveLastSetup({ seats: ["claude"], roles: {} }, env);
+    expect(loadLastSetup(env)?.seats).toEqual(["claude"]);
+    expect(loadLastSetup(env)?.roles).toBeUndefined();
+  });
+
   it("round-trip, and the key file is yours alone", () => {
     const env = { ROOM_CONFIG_DIR: tmp("cfg") } as NodeJS.ProcessEnv;
     expect(loadSettings(env)).toEqual({});
@@ -739,23 +755,33 @@ describe("the menu", () => {
   const DOWN = "\u001b[B";
   const RIGHT = "\u001b[C";
 
-  it("first run: pick seats and a role, save, and land on home", async () => {
+  it("first run: start opens choices, configure can save defaults and then launch them", async () => {
+    let result: MenuResult | undefined;
     const { c, saved } = ctx({ firstRun: true });
-    const r = render(<Menu ctx={c} onDone={() => undefined} />);
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
     await tick();
-    expect(r.lastFrame()).toContain("Set up your room");
-    for (const k of [DOWN, " ", DOWN, " ", RIGHT]) {
+    expect(r.lastFrame()).toContain("Start room");
+    r.stdin.write("\r");
+    await tick();
+    expect(result).toBeUndefined();
+    expect(r.lastFrame()).toContain("Start default (no seats set)");
+    expect(r.lastFrame()).toContain("Start last room setup (none yet)");
+    for (const k of [DOWN, DOWN, "\r", DOWN, " ", DOWN, " ", RIGHT]) {
       r.stdin.write(k);
       await tick();
     }
     expect(r.lastFrame()).toMatch(/\[x\] grok\s+role: Critic/);
-    // Down past wake, cap, TUI to Save.
-    for (const k of [DOWN, DOWN, DOWN, DOWN, "\r"]) {
+    // Down past wake, cap, TUI and Start to Save as default.
+    for (const k of [DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]) {
       r.stdin.write(k);
       await tick();
     }
     expect(saved).toEqual([{ seats: ["claude", "grok"], roles: { grok: "critic" } }]);
-    expect(r.lastFrame()).toContain("Start a room (claude, grok)");
+    for (const k of ["\u001b", "\r"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(result).toEqual({ action: "start", settings: saved[0] });
     r.unmount();
   });
 
@@ -765,7 +791,7 @@ describe("the menu", () => {
     const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
     await tick();
     expect(r.lastFrame()).toContain("Skills & MCP (1 skills, 1 servers)");
-    for (const k of [DOWN, DOWN, DOWN, "\r", DOWN, DOWN, "\r"]) {
+    for (const k of [DOWN, DOWN, "\r", DOWN, DOWN, "\r"]) {
       r.stdin.write(k);
       await tick();
     }
@@ -781,7 +807,10 @@ describe("the menu", () => {
     await tick();
     r.stdin.write("\r");
     await tick();
-    expect(result).toEqual({ action: "start" });
+    expect(result).toBeUndefined();
+    r.stdin.write("\r");
+    await tick();
+    expect(result).toEqual({ action: "start", settings: { seats: ["claude"] } });
     r.unmount();
   });
 
@@ -789,12 +818,100 @@ describe("the menu", () => {
     const { c, saved } = ctx();
     const r = render(<Menu ctx={c} onDone={() => undefined} />);
     await tick();
-    for (const k of [DOWN, DOWN, DOWN, DOWN, "\r", DOWN, DOWN, " ", DOWN, "\r"]) {
+    for (const k of [DOWN, DOWN, DOWN, "\r", DOWN, DOWN, " ", DOWN, "\r"]) {
       r.stdin.write(k);
       await tick();
     }
     expect(r.lastFrame()).toMatch(/\[x\] mcp linear/);
     expect(saved).toEqual([{ shareMcp: ["linear"] }]);
+    r.unmount();
+  });
+
+  it("starts the last setup as a new room and leaves defaults alone", async () => {
+    let result: MenuResult | undefined;
+    const lastSetup = { seats: ["claude", "grok"], roles: { grok: "critic" }, personas: { grok: "Look for edge cases" }, tui: false };
+    const { c, saved } = ctx({ settings: { seats: ["claude"] }, lastSetup });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of ["\r", DOWN, "\r"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(result).toEqual({ action: "start", settings: lastSetup });
+    expect(saved).toEqual([]);
+    expect(c.settings.seats).toEqual(["claude"]);
+    r.unmount();
+  });
+
+  it("configures seats, roles and personas for one room without saving defaults", async () => {
+    let result: MenuResult | undefined;
+    const { c, saved } = ctx({ settings: { seats: ["claude"], roles: { grok: "critic" }, personas: { grok: "Original persona" } } });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of ["\r", DOWN, DOWN, "\r"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(r.lastFrame()).toMatch(/grok\s+role: Critic\s+persona: Original persona/);
+    for (const k of [DOWN, " ", DOWN, " ", RIGHT, "\r", " with care", "\r", DOWN, DOWN, DOWN, DOWN, "\r"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(result).toEqual({ action: "start", settings: { seats: ["grok"], roles: { grok: "builder" }, personas: { grok: "Original persona with care" } } });
+    expect(saved).toEqual([]);
+    expect(c.settings.seats).toEqual(["claude"]);
+    expect(c.settings.roles?.grok).toBe("critic");
+    expect(c.settings.personas?.grok).toBe("Original persona");
+    r.unmount();
+  });
+
+  it("discarding configuration returns to the start choices with defaults intact", async () => {
+    let result: MenuResult | undefined;
+    const { c, saved } = ctx({ settings: { seats: ["claude"] } });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of ["\r", DOWN, DOWN, "\r", DOWN, " ", DOWN, " ", "\u001b"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(r.lastFrame()).toContain("Start default (claude)");
+    r.stdin.write("\r");
+    await tick();
+    expect(result).toEqual({ action: "start", settings: { seats: ["claude"] } });
+    expect(saved).toEqual([]);
+    r.unmount();
+  });
+
+  it("does not launch when defaults or last setup are missing", async () => {
+    let result: MenuResult | undefined;
+    const { c } = ctx();
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of ["\r", "\r"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(r.lastFrame()).toContain("No seats selected");
+    for (const k of [DOWN, "\r"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(r.lastFrame()).toContain("No last setup saved yet");
+    expect(result).toBeUndefined();
+    r.unmount();
+  });
+
+  it("explains when a last setup contains a seat outside the current roster", async () => {
+    let result: MenuResult | undefined;
+    const { c } = ctx({ lastSetup: { seats: ["hermes"] } });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of ["\r", DOWN, "\r"]) {
+      r.stdin.write(k);
+      await tick();
+    }
+    expect(r.lastFrame()).toContain("Seats unavailable in this roster: hermes");
+    expect(result).toBeUndefined();
     r.unmount();
   });
 });

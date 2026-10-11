@@ -53,17 +53,19 @@ and pnpm does not run it anyway; the room points it at your own `agy`.
 
 ## The menu
 
-`room` on its own opens a menu (also `room menu`). The first time, it
-walks you through your defaults; after that it opens on home:
+`room` on its own opens a menu (also `room menu`), with **Start room** first:
 
-- **Start a room** with your default seats, in the TUI (or the REPL, if
-  you chose it).
+- **Start room** opens three choices: **Start default**, **Start last room
+  setup**, or **Configure room**. Default and last setup show their seats.
+  Both start a new conversation; use Past rooms to resume an existing one.
+- **Configure room**, inside Start room, shows the full roster: your name;
+  who joins (space); each seat's role (←→, the web app's presets) and persona
+  (enter); what an untagged message wakes; the wake cap; TUI or REPL.
+  **Start room** uses these choices for this room. **Save as default** also
+  makes them your defaults. Back or Esc discards changes you haven't saved.
 - **Past rooms**, from this directory and every other place you have run
   one: when, who, how big, the last thing said. Read a transcript, resume
   it, or archive it.
-- **Room defaults**: your name; who joins (space); each seat's role (←→,
-  the web app's presets) and persona (enter, a sentence or two of who it
-  is); what an untagged message wakes; the wake cap; TUI or REPL.
 - **Moderator**: auto, you, off, or an OpenRouter model id, and your
   OpenRouter key.
 - **Skills & MCP**: every skill and MCP server the harnesses here have set
@@ -73,6 +75,13 @@ Defaults live in `~/.config/room/config.toml` (edit it by hand if you
 like); the key in `secrets.toml` beside it, readable only by you. An
 `OPENROUTER_API_KEY` in the environment wins. `room start` with no seats
 uses your defaults; flags still override them.
+
+The last setup is saved separately in `~/.config/room/last-room.toml` when
+a room finishes starting through the menu or `room start` / `room resume`.
+It keeps the selected seats, roles, personas, and menu preferences without
+changing your defaults. It appears after the first launch with this version;
+older transcripts do not contain a complete setup snapshot. On first use,
+choose Start room → Configure room to select your seats.
 
 ### Shared skills and MCP servers
 

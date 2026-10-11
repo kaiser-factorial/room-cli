@@ -26,7 +26,7 @@ import { render } from "ink";
 import { createElement } from "react";
 import { findMcpServers, findSkills } from "../src/discover.js";
 import { archiveRoom, humanBytes, listRooms, pruneRooms, readTranscript } from "../src/history.js";
-import { applySecrets, hasSettings, loadSecrets, loadSettings, saveOpenRouterKey, saveSettings, type Settings } from "../src/settings.js";
+import { applySecrets, hasSettings, loadLastSetup, loadSecrets, loadSettings, saveLastSetup, saveOpenRouterKey, saveSettings, type Settings } from "../src/settings.js";
 import { runHost } from "../src/hub/host.js";
 import { runJoinServer } from "../src/hub/join.js";
 import { runHook } from "../src/hub/hook.js";
@@ -233,9 +233,9 @@ function lineup(names: string[], roomFile: string | undefined, fallback: string[
   return file ? applyRoomFile(seats, file) : seats;
 }
 
-async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptions): Promise<void> {
+async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptions, setup?: Settings): Promise<void> {
   const cwd = resolve(opts.cwd);
-  const saved = withConfig(() => loadSettings());
+  const saved = setup ?? withConfig(() => loadSettings());
   const seats = withSessions(withPersonas(withRoles(withRoles(lineupSeats, settingRoles(lineupSeats, saved)), opts.role), saved), opts.session, opts.inPlace);
   const tui = opts.tui ?? saved.tui ?? false;
   const found = findMcpServers({ cwd });
@@ -258,6 +258,18 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     landCheck: opts.landCheck ?? (opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)).landCheck : undefined),
   };
   const moderator = opts.moderator ?? saved.moderator ?? "auto";
+  const remember = (room: Room) => {
+    saveLastSetup({
+      ...saved,
+      seats: seats.map((s) => s.name),
+      human: base.human,
+      roles: Object.fromEntries(seats.filter((s) => s.role).map((s) => [s.name, s.role!])),
+      wake: room.state.wake ?? "all",
+      cap: room.state.cap === null ? "off" : (room.state.cap ?? 6),
+      moderator,
+      tui,
+    });
+  };
   if (tui) {
     const store = new TuiStore();
     const room = await Room.open({ ...base, ui: new TuiUI(store) });
@@ -265,7 +277,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     store.status(`room "${name}" with ${seats.map((s) => s.name).join(", ")} in ${cwd}. /help for commands, Ctrl+C to cancel a round.`);
     store.status(`moderator: ${room.moderator?.label ?? "off"}; ${base.skills.length} skills shared`);
     try {
-      await runTui(room, store, room.start());
+      await runTui(room, store, room.start().then(() => remember(room)));
     } finally {
       await room.stop();
     }
@@ -280,6 +292,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   ui.status(`starting ${seats.map((s) => s.name).join(", ")} in ${cwd}`);
   try {
     await room.start();
+    remember(room);
     await runRepl(room, lines, ui);
   } finally {
     rl.close();
@@ -310,6 +323,7 @@ async function runMenu(): Promise<void> {
     roster: roster.seats,
     roles: roleList(),
     settings: withConfig(() => loadSettings()),
+    lastSetup: withConfig(() => loadLastSetup()),
     firstRun: !hasSettings(),
     openrouterKey: process.env.OPENROUTER_API_KEY || loadSecrets().openrouterApiKey,
     skills: findSkills({ cwd }),
@@ -333,8 +347,9 @@ async function runMenu(): Promise<void> {
   await app.waitUntilExit();
   const defaults: StartOptions = { cwd, git: true, desks: true, turnTimeout: "600", tui: loadSettings().tui ?? true };
   if (result.action === "start") {
-    const seats = lineup([], undefined, loadSettings().seats ?? []);
-    await runRoom(Room.freshName(cwd), seats, defaults);
+    const setup = result.settings;
+    const seats = lineup([], undefined, setup.seats ?? []);
+    await runRoom(Room.freshName(cwd), seats, { ...defaults, tui: setup.tui ?? true }, setup);
   } else if (result.action === "resume") {
     const r = result;
     await runRoom(r.name, lineup([], undefined, Room.savedSeats(r.cwd, r.name)), { ...defaults, cwd: r.cwd });

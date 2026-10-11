@@ -48,7 +48,16 @@ export function hasSettings(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
-  const path = settingsPath(env);
+  return readSettings(settingsPath(env));
+}
+
+/** The most recently opened room's setup, separate from the user's defaults. */
+export function loadLastSetup(env: NodeJS.ProcessEnv = process.env): Settings | undefined {
+  const path = join(configDir(env), "last-room.toml");
+  return existsSync(path) ? readSettings(path) : undefined;
+}
+
+function readSettings(path: string): Settings {
   if (!existsSync(path)) return {};
   let doc: Record<string, unknown>;
   try {
@@ -78,12 +87,19 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
 }
 
 export function saveSettings(s: Settings, env: NodeJS.ProcessEnv = process.env): string {
-  mkdirSync(configDir(env), { recursive: true });
+  return writeSettings(s, settingsPath(env), "room defaults, written by the menu (room menu). Edit freely.");
+}
+
+export function saveLastSetup(s: Settings, env: NodeJS.ProcessEnv = process.env): string {
+  return writeSettings(s, join(configDir(env), "last-room.toml"), "Last room setup. Starting it opens a new conversation.");
+}
+
+function writeSettings(s: Settings, path: string, comment: string): string {
+  mkdirSync(join(path, ".."), { recursive: true });
   const clean = Object.fromEntries(
     Object.entries(s).filter(([, v]) => v !== undefined && !(typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0)),
   );
-  const path = settingsPath(env);
-  writeFileSync(path, "# room defaults, written by the menu (room menu). Edit freely.\n" + stringify(clean) + "\n");
+  writeFileSync(path, `# ${comment}\n` + stringify(clean) + "\n");
   return path;
 }
 

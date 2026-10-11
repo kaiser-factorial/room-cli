@@ -1,7 +1,7 @@
 /**
- * The menu: `room` with no command. The first time, it walks through your
- * defaults; after that it opens on home: start a room with them, look back
- * at past rooms, change the defaults, set up the moderator, and see what
+ * The menu: `room` with no command. Start opens a choice of defaults, the
+ * last setup, or a configuration for this room. Also look back
+ * at past rooms, set up the moderator, and see what
  * skills and MCP servers the harnesses here have (and share them).
  *
  * Keys: ↑↓ move, enter picks or edits, space toggles, ←→ cycles a choice,
@@ -17,12 +17,13 @@ import type { SeatConfig } from "../../seat/types.js";
 import { maskKey, type Settings } from "../../settings.js";
 import type { Entry } from "../../transcript.js";
 
-export type MenuResult = { action: "start" } | { action: "resume"; cwd: string; name: string } | { action: "quit" };
+export type MenuResult = { action: "start"; settings: Settings } | { action: "resume"; cwd: string; name: string } | { action: "quit" };
 
 export interface MenuContext {
   roster: SeatConfig[];
   roles: Array<{ id: string; label: string }>;
   settings: Settings;
+  lastSetup?: Settings;
   firstRun: boolean;
   /** The saved OpenRouter key, or the environment's. */
   openrouterKey?: string;
@@ -38,7 +39,7 @@ export interface MenuContext {
   cwd: string;
 }
 
-type Screen = "home" | "defaults" | "moderator" | "skills" | "rooms" | "room" | "view";
+type Screen = "home" | "start" | "configure" | "moderator" | "skills" | "rooms" | "room" | "view";
 
 interface Editing {
   label: string;
@@ -51,12 +52,13 @@ const MOD_CHOICES = ["auto", "you", "off", "model"] as const;
 
 export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult) => void }) {
   const { exit } = useApp();
-  const [screen, setScreen] = useState<Screen>(ctx.firstRun ? "defaults" : "home");
+  const [screen, setScreen] = useState<Screen>("home");
   const [cursor, setCursor] = useState(0);
   const [settings, setSettings] = useState<Settings>(ctx.settings);
+  const [draft, setDraft] = useState<Settings>(ctx.settings);
   const [key, setKey] = useState<string | undefined>(ctx.openrouterKey);
   const [editing, setEditing] = useState<Editing | undefined>();
-  const [note, setNote] = useState<string | undefined>(ctx.firstRun ? "Welcome. Pick who joins your rooms by default, then Save." : undefined);
+  const [note, setNote] = useState<string | undefined>(ctx.firstRun ? "Welcome. Choose Start room, then Configure room to pick your seats." : undefined);
   const [rooms, setRooms] = useState<RoomSummary[]>(() => ctx.rooms());
   const [picked, setPicked] = useState<RoomSummary | undefined>();
   const [scroll, setScroll] = useState(0);
@@ -75,8 +77,19 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     ctx.save(s);
     setNote(msg);
   };
+  const start = (s: Settings) => {
+    if (!s.seats?.length) return setNote("No seats selected. Choose Configure room to pick who joins.");
+    const missing = s.seats.filter((name) => !ctx.roster.some((seat) => seat.name === name));
+    if (missing.length) return setNote(`Seats unavailable in this roster: ${missing.join(", ")}. Choose Configure room to pick available seats.`);
+    finish({ action: "start", settings: s });
+  };
+  const configure = () => {
+    setDraft(structuredClone(settings));
+    go("configure");
+  };
+  const edit = (patch: Partial<Settings>) => setDraft((s) => ({ ...s, ...patch }));
 
-  const inRoom = settings.seats ?? [];
+  const inRoom = draft.seats ?? [];
   const roleIds = ["", ...ctx.roles.map((r) => r.id)];
   const modSpec = settings.moderator ?? "auto";
   const modChoice: (typeof MOD_CHOICES)[number] = (MOD_CHOICES as readonly string[]).includes(modSpec) ? (modSpec as "auto") : "model";
@@ -97,26 +110,38 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     title = "room";
     rows = [
       {
-        label: `Start a room${inRoom.length ? ` (${inRoom.join(", ")})` : " (set your seats in Room defaults first)"}`,
-        enter: () => (inRoom.length ? finish({ action: "start" }) : setNote("No seats yet: pick them in Room defaults.")),
+        label: "Start room",
+        enter: () => go("start"),
       },
       { label: `Past rooms (${rooms.length})`, enter: () => go("rooms") },
-      { label: "Room defaults: who joins, roles, personas, your name", enter: () => go("defaults") },
       { label: `Moderator: ${modSpec === "auto" ? `auto (${key ? "OpenRouter" : "you, no key yet"})` : modSpec}`, enter: () => go("moderator") },
       { label: `Skills & MCP (${ctx.skills.length} skills, ${ctx.mcp.length} servers)`, enter: () => go("skills") },
       { label: "Quit", enter: () => finish({ action: "quit" }) },
     ];
-  } else if (screen === "defaults") {
-    title = ctx.firstRun ? "Set up your room" : "Room defaults";
+  } else if (screen === "start") {
+    title = "Start room";
+    rows = [
+      { label: `Start default (${settings.seats?.join(", ") || "no seats set"})`, enter: () => start(settings) },
+      {
+        label: `Start last room setup (${ctx.lastSetup?.seats?.join(", ") || "none yet"})`,
+        hint: "A new conversation with the last setup; use Past rooms to resume a conversation.",
+        enter: () => ctx.lastSetup?.seats?.length ? start(ctx.lastSetup) : setNote("No last setup saved yet. Start a default or configured room first."),
+      },
+      { label: "Configure room", enter: configure },
+      { label: "Back", enter: () => go("home") },
+    ];
+  } else if (screen === "configure") {
+    title = "Configure room";
+    body = <Text dimColor>Pick seats, roles, and personas for this room. Save as default to reuse this setup by default.</Text>;
     rows = [
       {
-        label: `Your name: ${settings.human ?? "Corina"}`,
-        enter: () => setEditing({ label: "Your name", value: settings.human ?? "Corina", done: (v) => v.trim() && update({ human: v.trim() }) }),
+        label: `Your name: ${draft.human ?? "Corina"}`,
+        enter: () => setEditing({ label: "Your name", value: draft.human ?? "Corina", done: (v) => v.trim() && edit({ human: v.trim() }) }),
       },
       ...ctx.roster.map((s): Row => {
         const on = inRoom.includes(s.name);
-        const role = settings.roles?.[s.name] ?? s.role ?? "";
-        const persona = settings.personas?.[s.name];
+        const role = draft.roles?.[s.name] ?? s.role ?? "";
+        const persona = draft.personas?.[s.name];
         return {
           label: (
             <Text>
@@ -125,56 +150,57 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
             </Text>
           ),
           hint: "space: in or out · ←→ role · enter: persona",
-          space: () => update({ seats: on ? inRoom.filter((x) => x !== s.name) : ctx.roster.map((r) => r.name).filter((n) => n === s.name || inRoom.includes(n)) }),
+          space: () => edit({ seats: on ? inRoom.filter((x) => x !== s.name) : ctx.roster.map((r) => r.name).filter((n) => n === s.name || inRoom.includes(n)) }),
           cycle: (d) => {
             const next = roleIds[(roleIds.indexOf(role) + d + roleIds.length) % roleIds.length];
-            const roles = { ...(settings.roles ?? {}) };
+            const roles = { ...(draft.roles ?? {}) };
             if (next) roles[s.name] = next;
             else delete roles[s.name];
-            update({ roles });
+            edit({ roles });
           },
           enter: () =>
             setEditing({
               label: `${s.name}'s persona (who it is, in a sentence or two; empty for none)`,
               value: persona ?? "",
               done: (v) => {
-                const personas = { ...(settings.personas ?? {}) };
+                const personas = { ...(draft.personas ?? {}) };
                 if (v.trim()) personas[s.name] = v.trim();
                 else delete personas[s.name];
-                update({ personas });
+                edit({ personas });
               },
             }),
         };
       }),
       {
-        label: `Untagged messages wake: ${settings.wake === "last" ? "whoever spoke last" : "everyone"}`,
+        label: `Untagged messages wake: ${draft.wake === "last" ? "whoever spoke last" : "everyone"}`,
         hint: "←→ or enter",
-        cycle: () => update({ wake: settings.wake === "last" ? "all" : "last" }),
-        enter: () => update({ wake: settings.wake === "last" ? "all" : "last" }),
+        cycle: () => edit({ wake: draft.wake === "last" ? "all" : "last" }),
+        enter: () => edit({ wake: draft.wake === "last" ? "all" : "last" }),
       },
       {
-        label: `Seat-to-seat wakes per message: ${settings.cap === "off" ? "no limit" : (settings.cap ?? 6)}`,
+        label: `Seat-to-seat wakes per message: ${draft.cap === "off" ? "no limit" : (draft.cap ?? 6)}`,
         hint: "←→",
         cycle: (d) => {
-          const cur = settings.cap === "off" ? 0 : (settings.cap ?? 6);
+          const cur = draft.cap === "off" ? 0 : (draft.cap ?? 6);
           const next = cur + d;
-          update({ cap: next <= 0 ? "off" : next });
+          edit({ cap: next <= 0 ? "off" : next });
         },
       },
       {
-        label: `Open rooms in: ${settings.tui === false ? "the plain REPL" : "the TUI"}`,
+        label: `Open rooms in: ${draft.tui === false ? "the plain REPL" : "the TUI"}`,
         hint: "←→ or enter",
-        cycle: () => update({ tui: settings.tui === false }),
-        enter: () => update({ tui: settings.tui === false }),
+        cycle: () => edit({ tui: draft.tui === false }),
+        enter: () => edit({ tui: draft.tui === false }),
       },
+      { label: <Text bold>Start room</Text>, enter: () => start(draft) },
       {
-        label: <Text bold>Save</Text>,
+        label: "Save as default",
         enter: () => {
-          persist(settings, "Saved. These are your defaults for room start and the menu.");
-          if (ctx.firstRun) go("home");
+          persist(draft, "Saved as default. Choose Start room when ready.");
+          setSettings(structuredClone(draft));
         },
       },
-      { label: "Back without saving", enter: () => (setSettings(ctx.settings), go("home")) },
+      { label: "Back", enter: () => go("start") },
     ];
   } else if (screen === "moderator") {
     title = "Moderator";
@@ -320,7 +346,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     else if (input === " ") (rows[cursor]?.space ?? rows[cursor]?.enter)?.();
     else if (k.leftArrow) rows[cursor]?.cycle?.(-1);
     else if (k.rightArrow) rows[cursor]?.cycle?.(1);
-    else if (k.escape) go(screen === "room" ? "rooms" : "home");
+    else if (k.escape) go(screen === "room" ? "rooms" : screen === "configure" ? "start" : "home");
     else if (input === "q" && screen === "home") finish({ action: "quit" });
   });
 
