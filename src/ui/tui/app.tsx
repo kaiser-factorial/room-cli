@@ -41,7 +41,7 @@ function PartView({ part, thoughts = "brief" }: { part: Part; thoughts?: Thought
     const text = thoughts === "full" ? part.text.trimEnd() : flat.length > THOUGHT_BRIEF ? `${flat.slice(0, THOUGHT_BRIEF - 1)}…` : flat;
     return <Text dimColor italic>{`thinking: ${text}`}</Text>;
   }
-  return <Text>{renderMarkdown(part.text.replace(/\n+$/, ""))}</Text>;
+  return <Text dimColor={part.dim}>{renderMarkdown(part.text.replace(/\n+$/, ""))}</Text>;
 }
 
 /** Only the last `max` lines of a growing block, so a long reply does not push the input off screen. */

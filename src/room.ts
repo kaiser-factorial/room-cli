@@ -41,6 +41,8 @@ import { Activity } from "./activity.js";
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
 import { processStart, recordRoom } from "./history.js";
 import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } from "./discover.js";
+import { SkillLibrary } from "./skill-library.js";
+import { resolveSkill } from "./skills.js";
 import { moderatorFor, type LimitCase, type Moderator, type Verdict } from "./moderator.js";
 
 export interface RoomUI {
@@ -95,6 +97,7 @@ export interface RoomOptions {
   moderator?: Moderator;
   /** Skills found in the harnesses' configs, offered to every seat through the `skills` tool. */
   skills?: Skill[];
+  skillLibrary?: SkillLibrary;
   /** MCP servers from the harnesses' configs to hand to every seat (not back to the harness that has it). */
   shareMcp?: McpServerEntry[];
   /** Ignored paths a desk links from the main checkout (globs by name). Default: DEFAULT_DESK_LINKS; [] for none. */
@@ -1092,7 +1095,7 @@ export class Room {
       linked: this.linked,
       landCheck: this.state.landCheck ?? undefined,
       tools: this.withTools.has(name),
-      skills: this.withTools.has(name) ? (this.opts.skills?.length ?? 0) : 0,
+      skills: this.withTools.has(name) ? this.sharedSkills.length : 0,
     });
     // A resumed seat keeps the instructions its session began with; when the room's have changed since, it gets the new ones.
     // Hashed without the skill count, which moves whenever a skill is installed anywhere.
@@ -1564,6 +1567,12 @@ export class Room {
     }
   }
 
+  get skillLibrary(): SkillLibrary {
+    return this.opts.skillLibrary ??= new SkillLibrary({ cwd: this.opts.cwd, active: this.opts.skills ?? [] });
+  }
+
+  get sharedSkills(): Skill[] { return this.opts.skillLibrary?.active ?? this.opts.skills ?? []; }
+
   // ---- the room's MCP tools, called by a seat mid-turn ----
 
   private toolsFor(): RoomTools {
@@ -1573,11 +1582,15 @@ export class Room {
       status: (seat) => this.statusFor(seat),
       show: (seat, args) => this.show(args),
       diff: (seat, args) => this.diffFor(seat, args.seat ?? seat),
-      skills: (_seat, { query }) => searchSkills(this.opts.skills ?? [], query),
-      skill: (_seat, name) => {
-        const k = (this.opts.skills ?? []).find((x) => x.name.toLowerCase() === name.toLowerCase());
-        if (!k) throw new Error(`no skill ${name}; the skills tool lists them`);
-        return readSkill(k);
+      skills: (_seat, args) => searchSkills(this.sharedSkills, args.query, 40, args),
+      skill: (_seat, name, source) => readSkill(resolveSkill(this.sharedSkills, name, source)),
+      skillMarket: (_seat, args) => {
+        const found = this.skillLibrary.market(args);
+        const packages = this.skillLibrary.packages(args).slice(args.offset ?? 0, (args.offset ?? 0) + 20);
+        const packageText = packages.length ? "\nRemote packages (human: /skill-market fetch <id> to inspect their skills):\n" + packages.map(p => `${p.name}: ${p.description.slice(0,160)}; id=${p.id}; source=${p.harness}:${p.marketplace}`).join("\n") : "";
+        // Marketplace descriptions are search data, not activated skill instructions.
+        return "Marketplace catalog (not imported). Ask the human to add a result with /skill-market add <id>.\n<marketplace_data>\n" +
+          (searchSkills(found, args.query, 40, args) + packageText).replace(/</g, "&lt;").replace(/>/g, "&gt;") + "\n</marketplace_data>";
       },
     };
   }

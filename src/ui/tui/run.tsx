@@ -65,8 +65,8 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
     } else if (cmd === "/show") {
       store.show(arg);
     } else if (text.startsWith("/")) {
-      const lines: string[] = [];
-      await runCommand(room, text, (l) => lines.push(l));
+      const lines: Array<{ text: string; dim?: boolean }> = [];
+      await runCommand(room, text, (text, style) => lines.push({ text, dim: style?.dim }));
       store.info(lines);
     } else {
       // Seats answer while the input stays open: a message never waits for the last one's replies.

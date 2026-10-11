@@ -85,22 +85,72 @@ choose Start room → Configure room to select your seats.
 
 ### Shared skills and MCP servers
 
-The room looks in `~/.claude/skills` (and plugin skills), `~/.codex/skills`,
-`~/.gemini/skills`, `~/.hermes/skills`, `~/.agents/skills`, and the
-project's `.claude/`, `.codex/`, `.agents/` skill folders; and for MCP
-servers in `~/.claude.json`, `.mcp.json`, `~/.codex/config.toml`, and
-`~/.gemini/settings.json`.
+Room shares **active native skills**, on demand through its MCP server. It reads
+standalone skill directories and native enablement settings: Claude's installed
+plugin registry and enabled flags; Codex's native installed/enabled plugin list
+(including account plugins); Grok's standalone/bundled skills and installed
+plugins; Gemini/Antigravity settings; Hermes's disabled list; Pi and shared skill
+folders. Marketplace checkouts, disabled plugins, archived copies, and supporting
+`upstream` skill files are not automatically activated. If Codex cannot verify
+account-installed plugins, Room reports that and shares only verified local
+plugins. Skill availability does not install a plugin's tools or dependencies.
 
-- Skills are found at any depth (skills nested in skills, plugin folders
-  like `.claude/skills` inside a plugin), and plugin commands
-  (`commands/*.md`) are offered too; `~/.codex/plugins` and `~/.grok` are
-  searched as well.
-- **Skills** are shared with every seat by default, through the room's own
-  MCP server: `skills` searches them (with no query, a count and a sample:
-  a machine can have hundreds), `skill <name>` gives one in full with the
-  paths of its files. So a skill set up only for Claude is usable by grok.
-- **MCP servers** you tick are handed to every seat at session start, except
-  the harness whose config has it (it loads it itself).
+Identical **instruction-file bytes** share one catalog entry, retaining all
+origins and their supporting-file directories. Unique names have no harness
+suffix. Different instruction versions with the same name get parenthetical
+source labels; exact IDs and source selectors distinguish them even within one
+harness. An ambiguous bare-name lookup fails with the available choices instead
+of selecting the first match. Supporting scripts are not collapsed or deleted.
+
+The human can manage skills during a room:
+
+```text
+/skills pdf                              # active Room skills
+/skill pdf --source hermes               # read a particular source
+/skill-import                            # native/Room alignment by harness
+/skill-import claude                     # refresh only Claude's active skills
+/skill-market pdf                        # skills and remote plugin packages
+/skill-market pdf --harness codex         # filter by native marketplace owner
+/skill-market pdf --marketplace vercel    # filter by marketplace name
+/skill-market --sources                  # registered sources and locations
+/skill-market --refresh --harness claude  # refresh catalogs online
+/skill-market fetch <package-id>          # download a package to inspect skills
+/skill-market add <skill-id>              # add a selected skill to Room
+/skill-market add pdf --source hermes     # names also work when unambiguous
+```
+
+Use `--offset 20` for the next result page. Search results show provenance in dim
+text; **✓** means those instruction bytes are available in Room. The import
+summary checks currently active native skills against Room's current catalog.
+Every add/import deduplicates automatically. `add <package-id>` also works when
+the package has exactly one skill; otherwise it lists the skills for selection.
+
+Agents get `skills({query, harness?, marketplace?, offset?})`,
+`skill({name, source?})` (name or exact content ID), and the read-only
+`skill_market({query, harness?, marketplace?, offset?})`. The preamble advertises
+the tools and a count, not every skill's full instructions. Marketplace results
+are catalog data; a human command activates a skill. Basic CLI seats without a
+Room MCP connection do not receive these tools.
+
+Marketplace search uses locally available catalogs from configured harness
+marketplaces, including cached cross-harness catalogs. `--refresh` fetches Git
+catalogs over HTTPS into **Room-owned snapshots**, without changing native
+checkouts or installing native plugins. Remote package listings remain searchable
+by name/description (and skill names where the marketplace publishes them);
+`fetch` retrieves their skill files on demand, respecting advertised commit pins.
+A marketplace that publishes only a package name cannot be searched by its
+unpublished internal skill names until the package has been fetched. Local-only
+sources are reread from disk. Refresh failures leave the last good catalog intact.
+
+Imports persist in `~/.config/room/skill-imports.json` (or `$ROOM_CONFIG_DIR`)
+as source references plus an instruction hash; marketplace snapshots remain
+available after refresh. Missing or changed imported instructions are reported
+and withheld until explicitly imported again. Native active skills are rediscovered
+when opening a room and refreshed per harness with `/skill-import`. No native
+skill files are deleted, renamed, or rewritten.
+
+**MCP servers** are separate: the servers you tick in Skills & MCP are handed to
+every seat at session start except the harness that already has that server.
 
 ### A check before landing
 

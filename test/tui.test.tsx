@@ -12,6 +12,12 @@ const SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const strip = (s: string | undefined) => (s ?? "").replace(SGR, "");
 
 describe("TuiStore", () => {
+  it("keeps provenance dim without dimming the skill title", () => {
+    const store=new TuiStore();
+    store.info([{text:"✓ pdf — Read PDFs"},{text:"    from claude / vendor",dim:true}]);
+    expect(store.finished[0].parts[0]).toMatchObject({text:"✓ pdf — Read PDFs",dim:undefined});
+    expect(store.finished[0].parts[1]).toMatchObject({text:"    from claude / vendor",dim:true});
+  });
   it("retains every thinking chunk in brief and off modes, including finished turns", () => {
     const s = new TuiStore();
     const long = "A detailed thought. ".repeat(30);

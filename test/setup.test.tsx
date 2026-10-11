@@ -77,6 +77,8 @@ describe("discovery", () => {
     };
     skill(join(h, ".claude", "skills"), "pdf", "Read PDFs");
     skill(join(h, ".claude", "plugins", "acme", "skills"), "deploy", "Ship it");
+    writeFileSync(join(h, ".claude", "settings.json"), JSON.stringify({enabledPlugins: {"acme@local": true}}));
+    writeFileSync(join(h, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({plugins: {"acme@local": [{scope:"user", installPath: join(h,".claude","plugins","acme")}]}}));
     skill(join(h, ".codex", "skills"), "sql", "Query safely");
     writeFileSync(join(h, ".claude", "skills", "pdf", "forms.md"), "fill forms");
     writeFileSync(join(h, ".claude.json"), JSON.stringify({ mcpServers: { linear: { command: "npx", args: ["linear-mcp"], env: { T: "1" } } } }));
@@ -95,7 +97,7 @@ describe("discovery", () => {
     expect(readSkill(pdf)).toContain("- forms.md");
   });
 
-  it("finds nested skills, skills under dot folders, deep plugin skills, plugin commands, and grok's; skips trash", () => {
+  it("finds active plugin skills and commands; excludes marketplace-only plugins and nested supporting skills", () => {
     const h = tmp("home");
     const skill = (dir: string, name: string) => {
       mkdirSync(dir, { recursive: true });
@@ -111,20 +113,19 @@ describe("discovery", () => {
     writeFileSync(join(plugin, "commands", "fill-form.md"), "---\ndescription: Fill a PDF form\n---\nSteps.\n");
     skill(join(h, ".codex", "plugins", "p", "skills", "cx"), "cx");
     skill(join(h, ".grok", "skills", "gk"), "gk");
+    writeFileSync(join(h,".claude/settings.json"), JSON.stringify({enabledPlugins: {"pdf-viewer@vendor":true}}));
+    writeFileSync(join(h,".claude/plugins/installed_plugins.json"),JSON.stringify({plugins:{"pdf-viewer@vendor":[{scope:"user",installPath:plugin}]}}));
     const found = findSkills({ home: h, cwd: tmp("cwd") });
     expect(found.map((k) => `${k.harness}:${k.name}${k.kind === "command" ? "(command)" : ""}`).sort()).toEqual([
-      "claude:deep",
       "claude:fill-form(command)",
       "claude:hidden",
       "claude:view-pdf",
-      "claude:view-pdf-upstream",
-      "codex:cx",
       "grok:gk",
     ]);
     const cmd = found.find((k) => k.name === "fill-form")!;
     expect(cmd.description).toBe("Fill a PDF form");
     expect(readSkill(cmd)).toContain("Steps.");
-    expect(searchSkills(found, "pdf form")).toContain("- fill-form (claude command): Fill a PDF form");
+    expect(searchSkills(found, "pdf form")).toContain("- fill-form: Fill a PDF form");
   });
 
   it("finds MCP servers in Claude's and Codex's configs", () => {
@@ -182,13 +183,13 @@ describe("searchSkills", () => {
   }));
   it("without a query: a count by harness and a short sample, never the whole list", () => {
     const out = searchSkills(many);
-    expect(out).toMatch(/^381 skills \(191 from codex, 190 from claude\)\. Pass a query/);
-    expect(out.split("\n").length).toBe(41);
-    expect(out.length).toBeLessThan(6000);
+    expect(out).toMatch(/^381 skills; showing 1–40/);
+    expect(out.split("\n").length).toBe(81);
+    expect(out.length).toBeLessThan(10000);
   });
   it("a query matches all its words, names first", () => {
-    expect(searchSkills(many, "pdf").split("\n").slice(1)).toEqual(["- pdf (codex): Read PDFs", "- skill-7 (claude): Fill PDF forms from a template"]);
-    expect(searchSkills(many, "pdf template")).toContain("1 match");
+    expect(searchSkills(many, "pdf").split("\n").filter(l => l.startsWith("- "))).toEqual(["- pdf: Read PDFs", "- skill-7: Fill PDF forms from a template"]);
+    expect(searchSkills(many, "pdf template")).toContain("1 skills match");
     expect(searchSkills(many, "nothing-like-this")).toMatch(/^No skill matches/);
   });
 });
@@ -266,7 +267,7 @@ describe("sharing skills and MCP servers with every seat", () => {
       });
       return ((await res.json()) as { result: { content: Array<{ text: string }> } }).result.content[0].text;
     };
-    expect(await call("skills")).toBe("1 skills (1 from claude):\n- pdf (claude): Read PDFs");
+    expect(await call("skills")).toContain("- pdf: Read PDFs");
     expect(await call("skill", { name: "PDF" })).toContain("Use pdftotext.");
     await room.say("@grok hi");
     expect(fakes.get("grok")!.prompts[0]).toContain("The room also shares 1 skill");

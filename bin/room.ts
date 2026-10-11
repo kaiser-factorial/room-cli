@@ -24,7 +24,8 @@ import { TuiStore } from "../src/ui/tui/store.js";
 import { LineSource, ReplUI, runRepl } from "../src/ui/repl.js";
 import { render } from "ink";
 import { createElement } from "react";
-import { findMcpServers, findSkills } from "../src/discover.js";
+import { findMcpServers } from "../src/discover.js";
+import { SkillLibrary } from "../src/skill-library.js";
 import { archiveRoom, humanBytes, listRooms, pruneRooms, readTranscript } from "../src/history.js";
 import { applySecrets, hasSettings, loadLastSetup, loadSecrets, loadSettings, saveLastSetup, saveOpenRouterKey, saveSettings, type Settings } from "../src/settings.js";
 import { runHost } from "../src/hub/host.js";
@@ -252,7 +253,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     cap: opts.cap !== undefined ? capOpt(opts.cap) : saved.cap === "off" ? null : saved.cap,
     mode: opts.parallel ? ("parallel" as const) : undefined,
     turnTimeoutMs: Number(opts.turnTimeout) * 1000,
-    skills: saved.shareSkills === false ? [] : findSkills({ cwd }),
+    skillLibrary: await SkillLibrary.open({ cwd, enabled: saved.shareSkills !== false }),
     shareMcp: found.filter((m) => saved.shareMcp?.includes(m.name)),
     deskLinks: saved.deskLinks,
     landCheck: opts.landCheck ?? (opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)).landCheck : undefined),
@@ -275,7 +276,8 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     const room = await Room.open({ ...base, ui: new TuiUI(store) });
     withConfig(() => room.useModerator(moderator));
     store.status(`room "${name}" with ${seats.map((s) => s.name).join(", ")} in ${cwd}. /help for commands, Ctrl+C to cancel a round.`);
-    store.status(`moderator: ${room.moderator?.label ?? "off"}; ${base.skills.length} skills shared`);
+    for (const warning of base.skillLibrary.warnings) store.status(warning);
+    store.status(`moderator: ${room.moderator?.label ?? "off"}; ${base.skillLibrary.active.length} skills shared`);
     try {
       await runTui(room, store, room.start().then(() => remember(room)));
     } finally {
@@ -288,7 +290,8 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   const ui = new ReplUI(lines);
   const room = await Room.open({ ...base, ui });
   withConfig(() => room.useModerator(moderator));
-  ui.status(`moderator: ${room.moderator?.label ?? "off"}; ${base.skills.length} skills shared`);
+  for (const warning of base.skillLibrary.warnings) ui.status(warning);
+  ui.status(`moderator: ${room.moderator?.label ?? "off"}; ${base.skillLibrary.active.length} skills shared`);
   ui.status(`starting ${seats.map((s) => s.name).join(", ")} in ${cwd}`);
   try {
     await room.start();
@@ -326,7 +329,7 @@ async function runMenu(): Promise<void> {
     lastSetup: withConfig(() => loadLastSetup()),
     firstRun: !hasSettings(),
     openrouterKey: process.env.OPENROUTER_API_KEY || loadSecrets().openrouterApiKey,
-    skills: findSkills({ cwd }),
+    skills: (await SkillLibrary.open({ cwd })).active,
     mcp: findMcpServers({ cwd }),
     rooms: () => listRooms(cwd, { everywhere: true }),
     transcript: readTranscript,
@@ -458,7 +461,7 @@ program
   .option("--wake <who>", "who an untagged message wakes in new rooms: last or all")
   .option("--cap <n>", "seat-to-seat wakes per thread in new rooms (a number, or off)")
   .option("--turn-timeout <seconds>", "per-turn timeout", "600")
-  .action((names: string[], opts: Omit<StartOptions, "cwd">) => {
+  .action(async (names: string[], opts: Omit<StartOptions, "cwd">) => {
     // stdout is the wire; anything else printed there corrupts it.
     console.log = console.info = console.debug = console.warn = (...a: unknown[]) => console.error(...a);
     const seats = lineup(names, opts.roomFile);
@@ -470,7 +473,7 @@ program
     const server = serveAcp(stream, {
       seats: withPersonas(withRoles(seats, settingRoles(seats, saved)), saved),
       human: opts.human ?? saved.human ?? "Corina",
-      skills: saved.shareSkills === false ? [] : findSkills(),
+      skillLibrary: await SkillLibrary.open({ enabled: saved.shareSkills !== false }),
       shareMcp: findMcpServers().filter((m) => saved.shareMcp?.includes(m.name)),
       git: opts.git ? undefined : false,
       desks: opts.desks,

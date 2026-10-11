@@ -526,7 +526,7 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
       continue;
     }
     if (text.startsWith("/")) {
-      await runCommand(room, text, (l) => out.write(l + "\n"));
+      await runCommand(room, text, (l, style) => out.write((style?.dim && out.isTTY ? `\x1b[2m${sanitizeForTerminal(l)}\x1b[22m` : sanitizeForTerminal(l)) + "\n"));
       continue;
     }
     void room.say(text).catch(report);

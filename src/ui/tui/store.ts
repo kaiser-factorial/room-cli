@@ -12,7 +12,7 @@ import { renderToolContent } from "../render.js";
 import { sanitizeForTerminal } from "../repl.js";
 import { ToolView } from "../tools.js";
 
-export type Part = { type: "text"; text: string } | { type: "tool"; line: string } | { type: "thought"; text: string };
+export type Part = { type: "text"; text: string; dim?: boolean } | { type: "tool"; line: string } | { type: "thought"; text: string };
 
 export interface Block {
   id: number;
@@ -81,8 +81,8 @@ export class TuiStore extends EventEmitter {
   }
 
   /** Lines of plain output: command results, help, a tool call shown in full. */
-  info(lines: string[]): void {
-    this.finished.push(this.block("info", lines.map((l) => ({ type: "text" as const, text: sanitizeForTerminal(l) }))));
+  info(lines: Array<string | { text: string; dim?: boolean }>): void {
+    this.finished.push(this.block("info", lines.map((l) => ({ type: "text" as const, text: sanitizeForTerminal(typeof l === "string" ? l : l.text), dim: typeof l === "string" ? undefined : l.dim }))));
     this.changed();
   }
 

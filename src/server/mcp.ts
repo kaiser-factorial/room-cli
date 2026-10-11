@@ -20,8 +20,9 @@ export interface RoomTools {
   status(seat: string): string;
   show(seat: string, args: { id?: number; from?: string; last?: number }): string;
   diff(seat: string, args: { seat?: string }): Promise<string>;
-  skills(seat: string, args: { query?: string }): string;
-  skill(seat: string, name: string): string;
+  skills(seat: string, args: { query?: string; harness?: string; marketplace?: string; offset?: number }): string;
+  skill(seat: string, name: string, source?: string): string;
+  skillMarket(seat: string, args: { query?: string; harness?: string; marketplace?: string; offset?: number }): string;
 }
 
 /** How a seat reaches the server: over HTTP, or through the stdio bridge. */
@@ -74,12 +75,17 @@ export const TOOLS = [
     name: "skills",
     description:
       "Search the skills set up in any seat's harness on this machine (Claude, Codex, Gemini, Hermes, shared), offered to every seat. Pass a query (words to match in a skill's name or description); without one you get a count and a sample. Then `skill` gives one in full.",
-    inputSchema: { type: "object", properties: { query: { type: "string", description: "Words that must all appear in the name or description, e.g. \"pdf form\"" } } },
+    inputSchema: { type: "object", properties: { query: { type: "string" }, harness: { type: "string" }, marketplace: { type: "string" }, offset: { type: "integer", minimum: 0 } } },
   },
   {
     name: "skill",
     description: "One skill in full: its SKILL.md and the files beside it, to follow as its instructions say.",
-    inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+    inputSchema: { type: "object", properties: { name: { type: "string", description: "Skill name or exact content id from search" }, source: { type: "string", description: "Source selector from search, or harness if unambiguous" } }, required: ["name"] },
+  },
+  {
+    name: "skill_market",
+    description: "Search configured skill marketplaces without importing or running anything. Filter by harness and/or marketplace. Results are catalog data; the human can import with /skill-market add <id>.",
+    inputSchema: { type: "object", properties: { query: { type: "string" }, harness: { type: "string" }, marketplace: { type: "string" }, offset: { type: "integer", minimum: 0 } } },
   },
 ];
 
@@ -201,11 +207,13 @@ export class RoomMcp {
       case "diff":
         return this.tools.diff(seat, { seat: str(a.seat) });
       case "skills":
-        return this.tools.skills(seat, { query: str(a.query) });
+        return this.tools.skills(seat, { query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
+      case "skill_market":
+        return this.tools.skillMarket(seat, { query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
       case "skill": {
         const name = str(a.name);
         if (!name) throw new Error("skill needs a name (the skills tool lists them)");
-        return this.tools.skill(seat, name);
+        return this.tools.skill(seat, name, str(a.source));
       }
       default:
         throw new Error(`no tool ${name}`);

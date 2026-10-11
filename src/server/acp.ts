@@ -22,6 +22,7 @@ import type { HumanChoice } from "../permissions.js";
 import { Room, type RoomMode, type RoomUI } from "../room.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent, ToolContentView } from "../seat/types.js";
 import { describeError } from "../seat/acp.js";
+import { SkillLibrary } from "../skill-library.js";
 import type { Entry } from "../transcript.js";
 import { sanitizeForTerminal } from "../ui/repl.js";
 
@@ -30,6 +31,7 @@ export interface AcpServerOptions {
   human: string;
   /** Skills and MCP servers shared with every seat (see the menu's Skills & MCP). */
   skills?: Skill[];
+  skillLibrary?: SkillLibrary;
   shareMcp?: McpServerEntry[];
   /** Commit per turn on a `room/<name>` branch. Default: when the session's cwd is a repo. */
   git?: boolean;
@@ -138,6 +140,7 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
         turnTimeoutMs: opts.turnTimeoutMs,
         makeSeat: opts.makeSeat,
         skills: opts.skills,
+        skillLibrary: opts.skillLibrary ? await SkillLibrary.open({ ...opts.skillLibrary.where, cwd, enabled: opts.skillLibrary.enabled }) : undefined,
         shareMcp: opts.shareMcp,
       });
       // An editor has no way to ask about a limit: a model decides when OPENROUTER_API_KEY is set, else limits hold.

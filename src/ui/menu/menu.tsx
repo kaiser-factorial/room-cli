@@ -10,6 +10,7 @@
 import { Box, Text, useApp, useInput } from "ink";
 import TextInput from "ink-text-input";
 import { useState } from "react";
+import { skillLabel, originsOf } from "../../skills.js";
 import type { McpServerEntry, Skill } from "../../discover.js";
 import { humanBytes, type RoomSummary } from "../../history.js";
 import { DEFAULT_MODERATOR_MODEL } from "../../moderator.js";
@@ -254,7 +255,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         space: () => update({ shareSkills: !share }),
         enter: () => update({ shareSkills: !share }),
       },
-      ...ctx.skills.map((k): Row => ({ label: <Text dimColor={!share}>{`  ${k.name.padEnd(24)} ${k.harness.padEnd(7)} ${truncate(k.description, 60)}`}</Text> })),
+      ...ctx.skills.map((k): Row => ({ label: <Text dimColor={!share}>{`  ${share ? "✓" : "○"} ${skillLabel(k, ctx.skills)} · ${truncate(k.description, 60)}`}<Text dimColor>{`  from ${[...new Set(originsOf(k).map(o => o.harness))].join(", ")}`}</Text></Text>, hint: originsOf(k).map(o => o.file).join(" · ") })),
       ...ctx.mcp.map((m): Row => {
         const on = shared.has(m.name);
         return {

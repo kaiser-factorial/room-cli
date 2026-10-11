@@ -27,7 +27,7 @@ export interface Settings {
   cap?: number | "off";
   /** Open rooms in the TUI. */
   tui?: boolean;
-  /** Offer every seat the skills found in any harness's config (the room's `skills` tool). Default on. */
+  /** Offer every seat the active skills found in native harnesses (the room's `skills` tool). Default on. */
   shareSkills?: boolean;
   /** MCP servers (by name, from any harness's config) to hand to every seat. */
   shareMcp?: string[];

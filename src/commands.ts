@@ -3,6 +3,7 @@
  * and room policy. Shared by the REPL and the ACP server; each supplies
  * where the output lines go.
  */
+import { runSkillCommand, type CommandOutput } from "./skill-commands.js";
 import { roleList } from "./preamble.js";
 import type { Room } from "./room.js";
 
@@ -37,6 +38,10 @@ export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/stop", args: "<seat>", description: "Cancel a seat's background work" },
   { name: "/perm", args: "<seat> [allow|ask|deny <pattern>]", description: "Show a seat's policy or add a rule" },
   { name: "/unperm", args: "<seat> <pattern>", description: "Remove a permission rule" },
+  { name: "/skills", args: "[query] [--harness name]", description: "Search active Room skills and see their sources" },
+  { name: "/skill", args: "<name|id> [--source source]", description: "Read a skill; select a source when names overlap" },
+  { name: "/skill-market", args: "[query|add name] [--harness name]", description: "Search marketplaces; --sources, --marketplace, --refresh" },
+  { name: "/skill-import", args: "[harness]", description: "Import active native skills; check alignment with Room" },
 ];
 
 export const INPUT_COMMANDS: SlashCommand[] = [
@@ -52,9 +57,14 @@ export const SLASH_COMMANDS = [...ROOM_COMMANDS, ...INPUT_COMMANDS];
 export const commandHelp = (commands: SlashCommand[]) => commands.map((c) => `  ${[c.name, c.args].filter(Boolean).join(" ").padEnd(34)} ${c.description}`).join("\n");
 export const COMMAND_HELP = commandHelp(ROOM_COMMANDS);
 
-export async function runCommand(room: Room, text: string, out: (line: string) => void): Promise<void> {
+export async function runCommand(room: Room, text: string, out: CommandOutput): Promise<void> {
   const [cmd, ...args] = text.trim().split(/\s+/);
   switch (cmd) {
+    case "/skills":
+    case "/skill":
+    case "/skill-market":
+    case "/skill-import":
+      return runSkillCommand(room, cmd, args, out);
     case "/parallel":
     case "/sequential": {
       room.setRoomMode(cmd === "/parallel" ? "parallel" : "sequential");
