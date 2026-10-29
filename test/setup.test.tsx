@@ -15,7 +15,7 @@ import { archiveRoom, isRunning, listRooms, pruneRooms, readTranscript, recordRo
 import { Room, type RoomUI } from "../src/room.js";
 import { applySecrets, loadLastSetup, loadSecrets, loadSettings, maskKey, saveLastSetup, saveOpenRouterKey, saveSettings } from "../src/settings.js";
 import { Transcript } from "../src/transcript.js";
-import { Menu, type MenuContext, type MenuResult } from "../src/ui/menu/menu.js";
+import { Menu, type MenuContext, type MenuResult, type PastRoomSummary } from "../src/ui/menu/menu.js";
 import type { SeatConfig } from "../src/seat/types.js";
 
 const dirs: string[] = [];
@@ -913,6 +913,98 @@ describe("the menu", () => {
     }
     expect(r.lastFrame()).toContain("Seats unavailable in this roster: hermes");
     expect(result).toBeUndefined();
+    r.unmount();
+  });
+
+  it("lists both kinds of past room and resumes a managed room in the current project", async () => {
+    let result: MenuResult | undefined;
+    const { c } = ctx({
+      rooms: () => [
+        {
+          kind: "managed", id: "room-123", name: "main", cwd: "/old-project", started: "2026-10-01T12:00:00Z",
+          seats: ["claude"], updated: new Date("2026-10-02T12:00:00Z"), bytes: 120, archived: false, desks: 1,
+        },
+        {
+          kind: "hosted", id: "shared", name: "shared", human: "Corina", updated: new Date("2026-10-01T12:00:00Z"),
+          bytes: 80, live: false,
+        },
+      ],
+    });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of [DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("main");
+    expect(r.lastFrame()).toContain("shared");
+    r.stdin.write("\r");
+    await tick();
+    expect(r.lastFrame()).toContain("managed room #room-123");
+    expect(r.lastFrame()).toContain("Resume here in /w");
+    for (const k of [DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(result).toEqual({ action: "resume", id: "room-123", cwd: "/w" });
+    r.unmount();
+  });
+
+  it("requires an explicit seat choice when a saved seat is missing from the current project's roster", async () => {
+    let result: MenuResult | undefined;
+    const { c } = ctx({
+      rooms: () => [{
+        kind: "managed", id: "room-123", name: "main", cwd: "/old-project", seats: ["hermes"],
+        updated: new Date("2026-10-02T12:00:00Z"), bytes: 120, archived: false, desks: 1,
+      }],
+    });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of [DOWN, "\r", "\r", DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("Unavailable in this project's roster: hermes");
+    expect(result).toBeUndefined();
+    for (const k of [DOWN, " ", DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(result).toEqual({ action: "resume", id: "room-123", cwd: "/w", seats: ["grok"] });
+    r.unmount();
+  });
+
+  it("opens a saved hosted room from Past rooms and can read its transcript", async () => {
+    let result: MenuResult | undefined;
+    const { c } = ctx({
+      rooms: () => [{ kind: "hosted", id: "shared", name: "shared", human: "Corina", updated: new Date("2026-10-01T12:00:00Z"), bytes: 80, live: false }],
+      transcript: () => ["[Corina] Prior decision", "[grok] Agreed"],
+    });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of [DOWN, "\r", "\r", "\r"]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("Prior decision");
+    r.stdin.write("\u001b");
+    await tick();
+    expect(r.lastFrame()).toContain("Open shared room (rehost saved transcript)");
+    for (const k of [DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(result).toEqual({ action: "host", name: "shared", live: false });
+    r.unmount();
+  });
+
+  it("attaches to a live hosted room from Past rooms", async () => {
+    let result: MenuResult | undefined;
+    const { c } = ctx({
+      rooms: () => [{ kind: "hosted", id: "shared", name: "shared", human: "Corina", updated: new Date("2026-10-01T12:00:00Z"), bytes: 80, live: true }],
+    });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of [DOWN, "\r", "\r"]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("Open shared room (attach to live host)");
+    for (const k of [DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(result).toEqual({ action: "host", name: "shared", live: true });
+    r.unmount();
+  });
+
+  it("loads endpoint-verified hosted status asynchronously in Past rooms", async () => {
+    let result: MenuResult | undefined;
+    const shared: PastRoomSummary = { kind: "hosted", id: "shared", name: "shared", human: "Corina", updated: new Date("2026-10-01T12:00:00Z"), bytes: 80, live: true };
+    const { c } = ctx({ rooms: async () => [shared] });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    expect(r.lastFrame()).toContain("Past rooms (1)");
+    for (const k of [DOWN, "\r", "\r"]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("Open shared room (attach to live host)");
+    for (const k of [DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(result).toEqual({ action: "host", name: "shared", live: true });
     r.unmount();
   });
 });

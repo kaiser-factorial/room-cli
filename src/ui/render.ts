@@ -35,7 +35,7 @@ export function compactDiff(oldText: string | undefined, newText: string, max = 
  * inside the working directory, relative to it.
  */
 export function shortPath(path: string, cwd = process.cwd()): string {
-  const desk = /\/\.room\/[^/]+\/desks\/[^/]+\/(.+)$/.exec(path);
+  const desk = /\/\.room\/(?:[^/]+\/){1,2}desks\/[^/]+\/(.+)$/.exec(path);
   if (desk) return desk[1];
   return path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path;
 }

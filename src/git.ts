@@ -2,7 +2,7 @@
  * Commit-per-turn versioning. The room owns git; seats are told not to touch it.
  */
 import { execFile } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
@@ -124,7 +124,14 @@ async function refExists(cwd: string, ref: string): Promise<boolean> {
  * first time. Reopening a room reuses it.
  */
 export async function ensureWorktree(cwd: string, path: string, branch: string, from: string): Promise<void> {
-  if (existsSync(join(path, ".git"))) return;
+  if (existsSync(join(path, ".git"))) {
+    const expected = realpathSync(resolve(cwd, await git(cwd, ["rev-parse", "--git-common-dir"])));
+    const actual = realpathSync(resolve(path, await git(path, ["rev-parse", "--git-common-dir"])));
+    if (actual !== expected) throw new Error(`existing desk ${path} belongs to another git repository`);
+    const checkedOut = await git(path, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (checkedOut !== branch) throw new Error(`existing desk ${path} is on ${checkedOut}, expected ${branch}`);
+    return;
+  }
   await git(cwd, ["worktree", "prune"]);
   if (await refExists(cwd, `refs/heads/${branch}`)) await git(cwd, ["worktree", "add", "-q", path, branch]);
   else await git(cwd, ["worktree", "add", "-q", "-b", branch, path, from]);

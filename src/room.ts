@@ -2,8 +2,8 @@
  * The Room: seats, transcript, scheduler, policy, and git, wired together.
  * The UI is injected so the REPL, tests, and a later TUI share this code.
  */
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { ConfigError, validateSeatName } from "./config.js";
 import {
@@ -29,6 +29,7 @@ import {
   topLevel,
 } from "./git.js";
 import { buildStamp } from "./build-info.js";
+import { assertManagedWorktreePath, assertManagedWorktreeRoot } from "./managed-worktrees.js";
 import { emptyPolicy, makeDecider, type Action, type HumanChoice, type Policy, type SeatPolicy } from "./permissions.js";
 import { BACKGROUND, buildPreamble, LAND, PASS, roleList, rolePrompt } from "./preamble.js";
 import { humanTags, parseAddress, scanMentions } from "./scheduler.js";
@@ -44,6 +45,7 @@ import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } f
 import { SkillLibrary } from "./skill-library.js";
 import { resolveSkill } from "./skills.js";
 import { moderatorFor, type LimitCase, type Moderator, type Verdict } from "./moderator.js";
+import { managedRoomDir, prepareManagedEpisode, type ManagedLease } from "./managed-store.js";
 
 export interface RoomUI {
   seatEvent(seat: string, ev: SeatEvent): void;
@@ -71,6 +73,8 @@ export interface RoomOptions {
   ui: RoomUI;
   /** Where the transcript and state live. Default: `<cwd>/.room/<name>`. */
   stateDir?: string;
+  /** Global managed conversation. Omit for the legacy local storage contract. */
+  managed?: { id: string };
   turnTimeoutMs?: number;
   /** Background turns are long by design. Default: an hour. */
   backgroundTimeoutMs?: number;
@@ -141,6 +145,8 @@ export interface RoomState {
   preambles?: Record<string, string>;
   modes: Record<string, string>;
   policy: Policy;
+  /** Internal native context identity for each seat, separate from its display name. */
+  contextIds?: Record<string, string>;
 }
 
 /** Errors that retrying cannot fix before something outside the room changes. */
@@ -169,6 +175,8 @@ function fileList(files: string[], max = 5): string {
 /** One conversation: the seats queued to answer, in order, and who is answering now. */
 interface Thread {
   id: number;
+  /** Human entry that started this thread, if any. */
+  requestId?: number;
   queue: string[];
   answering: Set<string>;
   /** Seat-to-seat wakes so far, against the cap. */
@@ -209,11 +217,17 @@ interface TurnResult {
 }
 
 export class Room {
+  /** Stable global id when this is a managed conversation. */
+  readonly id: string;
   readonly transcript: Transcript;
   readonly seats = new Map<string, Seat>();
   readonly state: RoomState;
   private readonly statePath: string;
   private readonly stateDir: string;
+  private readonly worktreeDir: string;
+  private readonly lease?: ManagedLease;
+  private readonly freshEpisode: boolean;
+  private readonly freshSessions = new Set<string>();
   private useGit = false;
   private useDesks = false;
   /** Trunk merges run one at a time, whichever seat finishes first. */
@@ -225,6 +239,7 @@ export class Room {
   /** What happened to a seat's desk since its last turn, told to it on its next. */
   private readonly deskNotes = new Map<string, string>();
   private stopped = false;
+  private stopPromise?: Promise<void>;
   private busy = false;
   private handoffs = 0;
   /**
@@ -265,31 +280,47 @@ export class Room {
   /** Seats untagged messages and @all leave alone for now; @seat still wakes them. */
   readonly muted = new Set<string>();
 
-  private constructor(readonly opts: RoomOptions) {
+  private constructor(readonly opts: RoomOptions, lease?: ManagedLease) {
+    this.lease = lease;
+    this.id = lease?.record.id ?? opts.name;
+    this.freshEpisode = Boolean(lease?.newEpisode);
     for (const s of opts.seats) {
       validateSeatName(s.name, "room");
       if (s.name.toLowerCase() === opts.human.toLowerCase()) {
         throw new ConfigError(`seat "${s.name}" has the same name as the human; pick another --human or seat name`);
       }
     }
-    this.stateDir = opts.stateDir ?? join(opts.cwd, ".room", opts.name);
-    mkdirSync(this.stateDir, { recursive: true });
+    this.stateDir = lease?.episode.stateDir ?? opts.stateDir ?? join(opts.cwd, ".room", opts.name);
+    this.worktreeDir = lease?.episode.worktreeDir ?? this.stateDir;
+    mkdirSync(this.stateDir, { recursive: true, mode: lease ? 0o700 : undefined });
     // The default state dir lives inside the shared working directory; keep it out of git.
     const ignore = join(opts.cwd, ".room", ".gitignore");
-    if (!opts.stateDir && !existsSync(ignore)) writeFileSync(ignore, "*\n");
+    if (!lease && !opts.stateDir && !existsSync(ignore)) {
+      mkdirSync(join(opts.cwd, ".room"), { recursive: true });
+      writeFileSync(ignore, "*\n");
+    }
     this.statePath = join(this.stateDir, "state.json");
-    this.transcript = Transcript.open(join(this.stateDir, "transcript.jsonl"));
+    this.transcript = Transcript.open(lease?.transcriptPath ?? join(this.stateDir, "transcript.jsonl"));
+    const previous = lease?.newEpisode && lease.previousEpisode && existsSync(join(lease.previousEpisode.stateDir, "state.json"))
+      ? JSON.parse(readFileSync(join(lease.previousEpisode.stateDir, "state.json"), "utf8")) as RoomState
+      : undefined;
     this.state = existsSync(this.statePath)
       ? (JSON.parse(readFileSync(this.statePath, "utf8")) as RoomState)
       : {
           name: opts.name,
-          started: new Date().toISOString(),
-          mode: opts.mode ?? "sequential",
+          started: lease?.record.started ?? new Date().toISOString(),
+          mode: previous?.mode ?? opts.mode ?? "sequential",
+          wake: previous?.wake,
+          cap: previous?.cap,
+          roles: previous?.roles,
+          seats: previous?.seats,
           cursors: {},
           sessions: {},
           modes: {},
           policy: {},
+          contextIds: {},
         };
+    this.state.contextIds ??= {};
     this.state.mode ??= "sequential";
     if (opts.auto) this.state.auto = true;
     this.mod = opts.moderator;
@@ -325,10 +356,14 @@ export class Room {
   }
 
   static async open(opts: RoomOptions): Promise<Room> {
-    const room = new Room(opts);
-    room.useGit = opts.git ?? (await isRepo(opts.cwd));
-    room.useDesks = room.useGit && opts.desks !== false;
-    return room;
+    const lease = opts.managed ? prepareManagedEpisode(opts.managed.id, opts.cwd) : undefined;
+    try {
+      const room = new Room(lease ? { ...opts, cwd: lease.episode.cwd } : opts, lease);
+      room.useGit = opts.git ?? (await isRepo(room.opts.cwd));
+      room.useDesks = room.useGit && opts.desks !== false;
+      if (room.useDesks && lease) assertManagedWorktreeRoot(lease.record, lease.episode);
+      return room;
+    } catch (err) { lease?.release(); throw err; }
   }
 
   /** A seat as system lines name it: with its harness when that differs, e.g. `claude (claude-agent-acp)`. */
@@ -340,7 +375,13 @@ export class Room {
 
   /** Where a seat works: its desk, or the shared directory. */
   seatCwd(seat: string): string {
-    return this.state.desks?.[seat]?.path ?? this.opts.cwd;
+    if (!this.useDesks) return this.opts.cwd;
+    const path = this.state.desks?.[seat]?.path;
+    if (!path) return this.opts.cwd;
+    if (this.lease) {
+      assertManagedWorktreePath(this.lease.record, this.lease.episode, path, seat);
+    }
+    return path;
   }
 
   get seatNames(): string[] {
@@ -358,6 +399,44 @@ export class Room {
 
   get auto(): boolean {
     return Boolean(this.state.auto);
+  }
+
+  private get pinPath(): string { return join(this.lease ? managedRoomDir(this.id) : this.stateDir, "pins.json"); }
+
+  listPins(): Array<{ id: number; text: string }> {
+    if (!existsSync(this.pinPath)) return [];
+    try {
+      const pins = JSON.parse(readFileSync(this.pinPath, "utf8")) as Array<{ id: number; text: string }>;
+      return Array.isArray(pins) ? pins.filter((p) => Number.isInteger(p.id) && typeof p.text === "string") : [];
+    } catch { return []; }
+  }
+
+  private savePins(pins: Array<{ id: number; text: string }>): void {
+    writeFileSync(this.pinPath, JSON.stringify(pins, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(this.pinPath, 0o600);
+  }
+
+  addPin(text: string): { id: number; text: string } {
+    const note = text.trim();
+    if (!note || note.length > 1000) throw new Error("a pin needs 1–1000 characters");
+    const pins = this.listPins();
+    if (pins.length >= 20) throw new Error("the room has 20 pins; remove one before adding another");
+    const entry = this.transcript.append("room", "system", `${this.opts.human} pinned: ${note}`);
+    const pin = { id: entry.id, text: note };
+    this.savePins([...pins, pin]);
+    return pin;
+  }
+
+  removePin(id: number): boolean {
+    const pins = this.listPins();
+    if (!pins.some((p) => p.id === id)) return false;
+    this.savePins(pins.filter((p) => p.id !== id));
+    this.transcript.append("room", "system", `${this.opts.human} removed pin #${id}.`);
+    return true;
+  }
+
+  private get branchToken(): string {
+    return this.lease?.episode.legacyDir ? this.opts.name : this.lease ? `${this.id}/${this.lease.episode.id}` : this.opts.name;
   }
 
   /** A seat's config with any role set in the room over the roster's. */
@@ -405,24 +484,35 @@ export class Room {
     const { ui } = this.opts;
     /** Seats whose saved session was opened outside a desk: they start fresh in one. */
     const movedIn = new Set<string>();
+    if (this.useDesks && this.lease) {
+      assertManagedWorktreeRoot(this.lease.record, this.lease.episode);
+      assertManagedWorktreePath(this.lease.record, this.lease.episode, this.trunkDir);
+      for (const seat of this.opts.seats) {
+        assertManagedWorktreePath(this.lease.record, this.lease.episode, join(this.worktreeDir, "desks", seat.name), seat.name);
+      }
+      const ignore = join(this.opts.cwd, ".room", ".gitignore");
+      mkdirSync(join(this.opts.cwd, ".room"), { recursive: true });
+      if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
+    }
     if (this.useGit) {
       if (this.useDesks) await this.openTrunk();
       else {
-        this.state.branch = await ensureRoomBranch(this.opts.cwd, this.opts.name);
+        this.state.branch = this.state.branch ?? await ensureRoomBranch(this.opts.cwd, this.branchToken);
         await this.commitHumanChanges("changes before the room opened");
       }
       if (this.useDesks) {
         const desks = (this.state.desks ??= {});
         for (const s of this.opts.seats) {
           if (!desks[s.name] && this.state.sessions[s.name]) movedIn.add(s.name);
-          const desk = { path: join(this.stateDir, "desks", s.name), branch: `desk/${this.opts.name}/${s.name}` };
+          const desk = { path: join(this.worktreeDir, "desks", s.name), branch: this.state.desks?.[s.name]?.branch ?? `desk/${this.branchToken}/${s.name}` };
+          if (this.lease) assertManagedWorktreePath(this.lease.record, this.lease.episode, desk.path, s.name);
           await ensureWorktree(this.opts.cwd, desk.path, desk.branch, this.state.branch!);
           desks[s.name] = desk;
           const linked = await linkIgnored(this.opts.cwd, desk.path, this.opts.deskLinks).catch(() => []);
           if (linked.length) this.linked = linked;
         }
         ui.status(
-          `git: trunk ${this.state.branch} in .room/${this.opts.name}/trunk, following your ${this.state.base?.branch ?? "checkout"}; ` +
+          `git: trunk ${this.state.branch} in ${this.trunkDir}, following your ${this.state.base?.branch ?? "checkout"}; ` +
             `each seat works in its own desk and lands with [land]; /sync brings landed work into your branch`,
         );
         if (this.linked.length) ui.status(`desks share the main checkout's ${this.linked.join(", ")} (linked, never committed)`);
@@ -474,9 +564,12 @@ export class Room {
     this.state.seats = this.seatNames;
     this.saveState();
     if (this.state.auto) ui.status("auto: tool calls run without asking, except your deny and ask rules (/auto off)");
-    recordRoom(this.opts.cwd, this.opts.name);
+    if (!this.lease) recordRoom(this.opts.cwd, this.opts.name);
     // So prune (and the menu) know this room is open.
     writeFileSync(join(this.stateDir, "pid"), `${process.pid} ${processStart(process.pid) ?? ""}`.trim());
+    if (this.freshEpisode && this.lease?.previousEpisode) {
+      this.transcript.append("room", "system", `Working project changed from ${this.lease.previousEpisode.cwd} to ${this.opts.cwd}. Earlier file paths and commits belong to their original project; agents now work in ${this.opts.cwd}.`);
+    }
     if (this.transcript.entries.length === 0) {
       this.transcript.append(
         "room",
@@ -484,6 +577,7 @@ export class Room {
         `Room "${this.opts.name}" opened with seats ${this.seatNames.join(", ")} and ${this.opts.human}.`,
       );
     }
+    this.lease?.commit();
   }
 
   private async startSeats(decide: PermissionDecider, movedIn: Set<string>): Promise<void> {
@@ -528,7 +622,11 @@ export class Room {
         if (!resumed) {
           const sid = await seat.newSession(cwd);
           this.state.sessions[config.name] = sid;
+          this.state.contextIds![config.name] = `ctx-${randomBytes(8).toString("hex")}`;
+          this.freshSessions.add(config.name);
           if (seen !== undefined) delete this.state.cursors[config.name];
+        } else {
+          this.state.contextIds![config.name] ??= `ctx-${randomBytes(8).toString("hex")}`;
         }
         const wanted = config.mode ?? pickAskMode(seat.modes);
         if (wanted && seat.setMode && seat.modes?.current !== wanted) {
@@ -609,7 +707,7 @@ export class Room {
     const { ui } = this.opts;
     const { text: body } = parseAddress(text, this.seatNames);
     const tags = humanTags(text, this.seatNames);
-    this.transcript.append(this.opts.human, "message", body);
+    const request = this.transcript.append(this.opts.human, "message", body);
     if (this.useDesks) void this.checkDirty();
     for (const t of tags.seats) if (this.benched.has(t)) this.unbench(t);
     // `!`: interrupt a busy seat so it reads this now.
@@ -637,7 +735,7 @@ export class Room {
       return { cancelled: false };
     }
     // An interrupt jumps the line: the seats it names answer before other threads go on.
-    return this.startThread(wanted, tags.urgent.some((u) => wanted.includes(u)));
+    return this.startThread(wanted, tags.urgent.some((u) => wanted.includes(u)), request.id);
   }
 
   /**
@@ -725,18 +823,19 @@ export class Room {
 
   // ---- threads: who answers, in what order ----
 
-  private startThread(queue: string[], first = false): Promise<RoundResult> {
-    const { thread, done } = this.newThread(queue);
+  private startThread(queue: string[], first = false, requestId?: number): Promise<RoundResult> {
+    const { thread, done } = this.newThread(queue, requestId);
     if (first) this.threads.unshift(...this.threads.splice(this.threads.indexOf(thread), 1));
     this.pump();
     return done;
   }
 
-  private newThread(queue: string[]): { thread: Thread; done: Promise<RoundResult> } {
+  private newThread(queue: string[], requestId?: number): { thread: Thread; done: Promise<RoundResult> } {
     let resolve!: (r: RoundResult) => void;
     const done = new Promise<RoundResult>((r) => (resolve = r));
     const thread: Thread = {
       id: ++this.threadCount,
+      requestId,
       queue: [...new Set(queue)],
       answering: new Set(),
       wakes: 0,
@@ -809,7 +908,7 @@ export class Room {
         if (t.cancelled) return;
         const { ui } = this.opts;
         const emit = (ev: SeatEvent) => (alongside && ui.sideEvent ? ui.sideEvent(seat, ev) : ui.seatEvent(seat, ev));
-        const entry = await this.runTurn(seat, { emit, parallel, cancelled: () => t.cancelled, after: order?.wait });
+        const entry = await this.runTurn(seat, { emit, parallel, cancelled: () => t.cancelled, after: order?.wait, requestId: t.requestId });
         const cut = this.interrupted.delete(seat) && entry?.text.endsWith(`(interrupted by ${this.opts.human})`);
         if (entry?.kind === "message" && !cut && !t.cancelled && !this.stopped) {
           this.maybeBackground(seat, entry.text);
@@ -1080,11 +1179,33 @@ export class Room {
     return false;
   }
 
-  private buildPrompt(name: string, parallel: boolean): string {
+  private buildPrompt(name: string, parallel: boolean, requestId?: number): string {
     const config = this.configOf(name);
     const first = this.state.cursors[name] === undefined;
-    const delta = this.transcript.since(this.state.cursors[name] ?? 0);
-    const rendered = renderDelta(delta, name, [this.opts.human, "room"]);
+    let delta = this.transcript.since(this.state.cursors[name] ?? 0);
+    let handoff = "";
+    if (this.lease && first && this.freshSessions.has(name) && delta.length) {
+      // The human message that started this thread belongs to this turn. Keep
+      // it intact while bounding the earlier conversation history.
+      const currentRequest = delta.find((entry) => entry.id === requestId && entry.from === this.opts.human && entry.kind === "message");
+      const history = currentRequest ? delta.filter((entry) => entry.id !== currentRequest.id) : delta;
+      const recent: Entry[] = [];
+      let bytes = 0;
+      for (const entry of [...history].reverse()) {
+        const trimmed = entry.text.length > 2000 ? { ...entry, text: entry.text.slice(0, 2000) + `… [entry #${entry.id} shortened; use show for full text]` } : entry;
+        const size = trimmed.text.length + 100;
+        if (recent.length >= 20 || (recent.length && bytes + size > 12_000)) break;
+        recent.unshift(trimmed);
+        bytes += size;
+      }
+      delta = currentRequest ? [...recent, currentRequest].sort((a, b) => a.id - b.id) : recent;
+      const firstId = delta[0]?.id ?? 0;
+      const pins = this.listPins();
+      handoff = `[room]: This is the same conversation, now working in ${this.opts.cwd}. Prior project paths and commits are historical context, not files in this project. ` +
+        `This handoff includes ${delta.length} recent entries${firstId > 1 ? ` starting at #${firstId}; earlier entries are available through the room show tool` : ""}.\n` +
+        (pins.length ? `Human-pinned notes (the #id locates the original transcript entry):\n${pins.map((p) => `- #${p.id}: ${p.text}`).join("\n")}\n` : "No pinned notes; older transcript entries remain available through the room show tool.\n");
+    }
+    const rendered = renderDelta(delta, name, [this.opts.human, "room"], this.lease ? this.state.contextIds?.[name] : undefined, this.freshSessions.has(name), Boolean(handoff));
     const instructions = buildPreamble({
       seat: config,
       seats: this.opts.seats,
@@ -1119,6 +1240,7 @@ export class Room {
     this.modNotes.delete(name);
     return (
       preamble +
+      (handoff ? `${handoff}\n---\n\n` : "") +
       note +
       (cut ? `${cut}\n\n` : "") +
       (rendered || `[room]: Your turn. Reply ${PASS} if you have nothing to add.`) +
@@ -1189,12 +1311,12 @@ export class Room {
       // Cut short by the human: what it had written stays, marked, and its tags wake nobody.
       this.cutNotes.set(name, `[room]: ${by} interrupted your last turn to say something. Read it first; pick your work back up only if it still stands.`);
       return reply
-        ? this.transcript.append(name, "message", `${reply}\n\n(interrupted by ${by})`, steps)
+        ? this.transcript.append(name, "message", `${reply}\n\n(interrupted by ${by})`, steps, this.state.contextIds?.[name])
         : this.transcript.append("room", "system", `${name} was interrupted by ${by}.`, steps);
     }
     return !reply || reply === PASS || r.stopReason === "cancelled"
-      ? this.transcript.append(name, "pass", "", steps)
-      : this.transcript.append(name, "message", reply, steps);
+      ? this.transcript.append(name, "pass", "", steps, this.state.contextIds?.[name])
+      : this.transcript.append(name, "message", reply, steps, this.state.contextIds?.[name]);
   }
 
   /** Bench a seat whose failures will not clear by themselves. */
@@ -1213,14 +1335,14 @@ export class Room {
 
   async runTurn(
     name: string,
-    how: { emit?: (ev: SeatEvent) => void; parallel?: boolean; cancelled?: () => boolean; after?: Promise<void> } = {},
+    how: { emit?: (ev: SeatEvent) => void; parallel?: boolean; cancelled?: () => boolean; after?: Promise<void>; requestId?: number } = {},
   ): Promise<Entry | undefined> {
     const { ui } = this.opts;
     if (!this.seats.has(name)) throw new Error(`no such seat: ${name}`);
     if (this.useDesks) await this.syncDesk(name);
     // A cancel that came during the git work above: the seat never starts.
     if (how.cancelled?.()) return undefined;
-    const prompt = this.buildPrompt(name, Boolean(how.parallel));
+    const prompt = this.buildPrompt(name, Boolean(how.parallel), how.requestId);
     const snapshot = this.transcript.last;
     this.reading.set(name, snapshot);
     this.posts.delete(name);
@@ -1404,7 +1526,7 @@ export class Room {
 
   /** Where the trunk is checked out: its own worktree with desks, else your directory. */
   get trunkDir(): string {
-    return this.useDesks ? join(this.stateDir, "trunk") : this.opts.cwd;
+    return this.useDesks ? join(this.worktreeDir, "trunk") : this.opts.cwd;
   }
 
   /**
@@ -1413,7 +1535,7 @@ export class Room {
    */
   private async openTrunk(): Promise<void> {
     const cwd = this.opts.cwd;
-    const branch = `room/${this.opts.name}`;
+    const branch = this.state.branch ?? `room/${this.branchToken}`;
     const head = await revParse(cwd, "HEAD");
     if (!head) {
       throw new ConfigError(
@@ -1429,6 +1551,7 @@ export class Room {
     }
     this.state.base ??= { branch: current === "HEAD" ? undefined : current, sha: head };
     this.state.branch = branch;
+    if (this.lease) assertManagedWorktreePath(this.lease.record, this.lease.episode, this.trunkDir);
     await ensureWorktree(cwd, this.trunkDir, branch, this.state.base.sha);
   }
 
@@ -1625,7 +1748,7 @@ export class Room {
     const wait = mine.at + gap - Date.now();
     if (wait > 0) throw new Error(`Not posted: one post every ${Math.round(gap / 1000)}s; try again in ${Math.ceil(wait / 1000)}s, or keep working.`);
     this.posts.set(seat, { count: mine.count + 1, at: Date.now(), text });
-    this.transcript.append(seat, "message", text);
+    this.transcript.append(seat, "message", text, undefined, this.state.contextIds?.[seat]);
     const { ui } = this.opts;
     if (ui.posted) ui.posted(seat, text);
     else ui.status(`${seat} posted: ${text}`);
@@ -1668,7 +1791,7 @@ export class Room {
     ].join("\n");
   }
 
-  private show(args: { id?: number; from?: string; last?: number }): string {
+  private show(args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string {
     const all = this.transcript.entries;
     let picked: Entry[];
     if (args.id !== undefined) {
@@ -1676,9 +1799,11 @@ export class Room {
       if (!e) throw new Error(`no entry ${args.id} (last is ${this.transcript.last})`);
       picked = [e];
     } else {
-      const n = Math.min(Math.max(1, Math.floor(args.last ?? 5)), 50);
+      const requested = args.limit ?? args.last ?? 5;
+      const n = Number.isFinite(requested) ? Math.min(Math.max(1, Math.floor(requested)), 50) : 5;
       const from = args.from?.toLowerCase();
-      picked = all.filter((e) => !from || e.from.toLowerCase() === from).slice(-n);
+      const filtered = all.filter((e) => (!from || e.from.toLowerCase() === from) && (args.before === undefined || e.id < args.before) && (args.after === undefined || e.id > args.after));
+      picked = args.after !== undefined ? filtered.slice(0, n) : filtered.slice(-n);
     }
     if (!picked.length) return "No entries.";
     return picked
@@ -1754,18 +1879,32 @@ export class Room {
   }
 
   async stop(): Promise<void> {
+    if (this.stopped) return;
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = this.stopNow();
+    try { await this.stopPromise; }
+    finally { this.stopPromise = undefined; }
+  }
+
+  private async stopNow(): Promise<void> {
     this.stopped = true;
-    const running = [...this.background.values()];
-    // A harness that ignores cancel must not hold the room open: a short grace, then stop its process.
-    await Promise.all([...this.background.keys()].map((n) => this.stopBackground(n, 3000)));
-    await Promise.all([...this.seats.values()].map((s) => s.stop().catch(() => undefined)));
-    await Promise.race([Promise.allSettled(running), new Promise((r) => setTimeout(r, 2000))]);
-    await this.mcp?.stop();
-    rmSync(join(this.stateDir, "pid"), { force: true });
-    this.saveState();
+    try {
+      const running = [...this.background.values()];
+      // A harness that ignores cancel must not hold the room open: a short grace, then stop its process.
+      await Promise.all([...this.background.keys()].map((n) => this.stopBackground(n, 3000)));
+      const closed = await Promise.allSettled([...this.seats.values()].map((s) => s.stop()));
+      await Promise.race([Promise.allSettled(running), new Promise((r) => setTimeout(r, 2000))]);
+      await this.mcp?.stop();
+      rmSync(join(this.stateDir, "pid"), { force: true });
+      this.saveState();
+      const failed = closed.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (failed) throw failed.reason;
+      this.lease?.release();
+    } catch (err) { this.stopped = false; throw err; }
   }
 
   private saveState(): void {
-    writeFileSync(this.statePath, JSON.stringify(this.state, null, 2) + "\n");
+    writeFileSync(this.statePath, JSON.stringify(this.state, null, 2) + "\n", { mode: this.lease ? 0o600 : undefined });
+    if (this.lease) chmodSync(this.statePath, 0o600);
   }
 }

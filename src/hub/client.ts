@@ -7,16 +7,19 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { basename, join } from "node:path";
-import { alive, hubsDir, readHubFile, type HubInfo } from "./hub.js";
+import { alive, hubsDir, probeHub, readHubFile, type HubInfo } from "./hub.js";
+import { processOwnerStatus, processStamp } from "../process-lock.js";
 
 /** Rooms hosted on this machine right now. */
-export function openHubs(env: NodeJS.ProcessEnv = process.env): HubInfo[] {
+export async function openHubs(env: NodeJS.ProcessEnv = process.env): Promise<HubInfo[]> {
   const dir = hubsDir(env);
   if (!existsSync(dir)) return [];
-  return readdirSync(dir)
+  const saved = readdirSync(dir)
     .filter((f) => f.endsWith(".json"))
     .map((f) => readHubFile(basename(f, ".json"), env))
-    .filter((h): h is HubInfo => !!h && alive(h.pid));
+    .filter((h): h is HubInfo => !!h);
+  const checked = await Promise.all(saved.map(async (h) => await probeHub(h) ? h : undefined));
+  return checked.filter((h): h is HubInfo => !!h);
 }
 
 export class HubError extends Error {}
@@ -58,9 +61,15 @@ export interface Membership {
   harnessPid: number;
   /** The `room mcp` server's own pid, to clean up after it. */
   pid: number;
+  /** Start identity of the MCP process, to distinguish a later reuse of its PID. */
+  stamp?: string;
   /** The last message id a hook pinged about, and the last one a Stop hook held the turn for. */
   pinged?: number;
   held?: number;
+  /** Last shared entry actually delivered to this MCP session. */
+  lastReadId?: number;
+  /** Host generation for which the hook already requested an MCP rejoin. */
+  reopenedNotifiedKey?: string;
 }
 
 export const membersDir = (env: NodeJS.ProcessEnv = process.env) => join(hubsDir(env), "members");
@@ -68,7 +77,7 @@ const memberFile = (pid: number, env: NodeJS.ProcessEnv) => join(membersDir(env)
 
 export function saveMembership(m: Membership, env: NodeJS.ProcessEnv = process.env): void {
   mkdirSync(membersDir(env), { recursive: true });
-  writeFileSync(memberFile(m.pid, env), JSON.stringify(m), { mode: 0o600 });
+  writeFileSync(memberFile(m.pid, env), JSON.stringify({ ...m, stamp: m.stamp ?? processStamp(m.pid) }), { mode: 0o600 });
 }
 
 export function dropMembership(pid: number, env: NodeJS.ProcessEnv = process.env): void {
@@ -83,7 +92,9 @@ export function memberships(env: NodeJS.ProcessEnv = process.env): Membership[] 
     if (!f.endsWith(".json")) continue;
     try {
       const m = JSON.parse(readFileSync(join(dir, f), "utf8")) as Membership;
-      if (alive(m.pid)) out.push(m);
+      // Hooks may run where `ps` is unavailable. Keep an uncertain but still
+      // running MCP member; the keyed host endpoint validates its token later.
+      if (alive(m.pid) && (!m.stamp || processOwnerStatus(m) !== "dead")) out.push(m);
       else rmSync(join(dir, f), { force: true });
     } catch {
       /* half written */

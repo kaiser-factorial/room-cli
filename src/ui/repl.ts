@@ -532,5 +532,4 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
     void room.say(text).catch(report);
   }
   ui.status("closing seats");
-  await room.stop();
 }

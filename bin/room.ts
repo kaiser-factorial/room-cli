@@ -5,6 +5,7 @@
  * `start` and `resume` open a room in a REPL; `acp` serves it to an editor;
  * `doctor`, `roster`, and `spike` check the seats.
  */
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import readline from "node:readline/promises";
@@ -21,18 +22,20 @@ import { roleList, rolePrompt } from "../src/preamble.js";
 import { serveAcp } from "../src/server/acp.js";
 import { runTui, TuiUI } from "../src/ui/tui/run.js";
 import { TuiStore } from "../src/ui/tui/store.js";
-import { LineSource, ReplUI, runRepl } from "../src/ui/repl.js";
+import { LineSource, ReplUI, runRepl, sanitizeForTerminal } from "../src/ui/repl.js";
 import { render } from "ink";
 import { createElement } from "react";
 import { findMcpServers } from "../src/discover.js";
 import { SkillLibrary } from "../src/skill-library.js";
-import { archiveRoom, humanBytes, listRooms, pruneRooms, readTranscript } from "../src/history.js";
+import { archiveManagedRoom, humanBytes, listManagedSummaries, pruneManagedRooms, readManagedTranscript } from "../src/history.js";
+import { createManagedRoom, freshManagedName, managedNameExists, readManagedRoom, resolveManagedRoom } from "../src/managed-store.js";
 import { applySecrets, hasSettings, loadLastSetup, loadSecrets, loadSettings, saveLastSetup, saveOpenRouterKey, saveSettings, type Settings } from "../src/settings.js";
-import { runHost } from "../src/hub/host.js";
+import { runAttachedHost, runHost } from "../src/hub/host.js";
+import { listVerifiedHubs, probeHub, readHubFile, readHostedTranscript } from "../src/hub/hub.js";
 import { runJoinServer } from "../src/hub/join.js";
 import { runHook } from "../src/hub/hook.js";
 import { setupAntigravity, setupClaude, setupGrok, setupMcpOnly } from "../src/hub/setup.js";
-import { Menu, type MenuContext, type MenuResult } from "../src/ui/menu/menu.js";
+import { Menu, type MenuContext, type MenuResult, type PastRoomSummary } from "../src/ui/menu/menu.js";
 
 applySecrets();
 const program = new Command();
@@ -221,8 +224,8 @@ function withRoles(seats: SeatConfig[], roles: string[] | undefined): SeatConfig
 }
 
 /** Seats named on the command line, else the room file's, with the room file's overrides applied. */
-function lineup(names: string[], roomFile: string | undefined, fallback: string[] = []): SeatConfig[] {
-  const roster = withConfig(() => loadRoster(program.opts().roster));
+function lineup(names: string[], roomFile: string | undefined, fallback: string[] = [], cwd = process.cwd()): SeatConfig[] {
+  const roster = withConfig(() => loadRoster(program.opts().roster, cwd));
   const file = roomFile ? withConfig(() => loadRoomFile(roomFile)) : undefined;
   const saved = withConfig(() => loadSettings()).seats ?? [];
   const wanted = names.length ? names : file?.seats?.length ? file.seats : fallback.length ? fallback : saved;
@@ -234,7 +237,7 @@ function lineup(names: string[], roomFile: string | undefined, fallback: string[
   return file ? applyRoomFile(seats, file) : seats;
 }
 
-async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptions, setup?: Settings): Promise<void> {
+async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptions, setup?: Settings, managedId?: string): Promise<void> {
   const cwd = resolve(opts.cwd);
   const saved = setup ?? withConfig(() => loadSettings());
   const seats = withSessions(withPersonas(withRoles(withRoles(lineupSeats, settingRoles(lineupSeats, saved)), opts.role), saved), opts.session, opts.inPlace);
@@ -243,6 +246,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   const base = {
     name,
     cwd,
+    managed: managedId ? { id: managedId } : undefined,
     seats,
     human: opts.human ?? saved.human ?? "Corina",
     git: opts.git ? undefined : false,
@@ -274,14 +278,21 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   if (tui) {
     const store = new TuiStore();
     const room = await Room.open({ ...base, ui: new TuiUI(store) });
+    let started = false;
     withConfig(() => room.useModerator(moderator));
     store.status(`room "${name}" with ${seats.map((s) => s.name).join(", ")} in ${cwd}. /help for commands, Ctrl+C to cancel a round.`);
     for (const warning of base.skillLibrary.warnings) store.status(warning);
     store.status(`moderator: ${room.moderator?.label ?? "off"}; ${base.skillLibrary.active.length} skills shared`);
+    const ready = room.start().then(() => {
+      started = true;
+      remember(room);
+    });
     try {
-      await runTui(room, store, room.start().then(() => remember(room)));
+      await runTui(room, store, ready);
     } finally {
+      await ready.catch(() => undefined);
       await room.stop();
+      if (started) console.log(`Resume with: room resume ${room.id}`);
     }
     return;
   }
@@ -289,17 +300,20 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   const lines = new LineSource(rl);
   const ui = new ReplUI(lines);
   const room = await Room.open({ ...base, ui });
+  let started = false;
   withConfig(() => room.useModerator(moderator));
   for (const warning of base.skillLibrary.warnings) ui.status(warning);
   ui.status(`moderator: ${room.moderator?.label ?? "off"}; ${base.skillLibrary.active.length} skills shared`);
   ui.status(`starting ${seats.map((s) => s.name).join(", ")} in ${cwd}`);
   try {
     await room.start();
+    started = true;
     remember(room);
     await runRepl(room, lines, ui);
   } finally {
     rl.close();
     await room.stop();
+    if (started) console.log(`Resume with: room resume ${room.id}`);
   }
 }
 
@@ -318,10 +332,38 @@ function withPersonas(seats: SeatConfig[], saved: Settings): SeatConfig[] {
   });
 }
 
+/** Resume the same conversation in the chosen project, with that project's roster. */
+async function runSavedRoom(ref: string, names: string[], opts: StartOptions): Promise<void> {
+  const cwd = realpathSync(resolve(opts.cwd));
+  const saved = resolveManagedRoom(ref);
+  if (!saved) throw new ConfigError(`no saved room "${ref}" in global history`);
+  const episode = saved.episodes.find((e) => e.cwd === cwd) ?? saved.episodes.find((e) => e.id === saved.activeEpisodeId);
+  const previousSeats = episode ? Room.savedSeats(episode.cwd, saved.name, episode.stateDir) : [];
+  await runRoom(saved.name, lineup(names, opts.roomFile, previousSeats, cwd), opts, undefined, saved.id);
+}
+
 async function runMenu(): Promise<void> {
-  const cwd = process.cwd();
+  const cwd = realpathSync(process.cwd());
   const roster = withConfig(() => loadRoster(program.opts().roster));
   let result = { action: "quit" } as MenuResult;
+  const pastRooms = async (): Promise<PastRoomSummary[]> => [
+    ...listManagedSummaries().map((r) => {
+      const record = readManagedRoom(r.id);
+      const here = record?.episodes.find((episode) => episode.cwd === cwd);
+      const projectSeats = here ? Room.savedSeats(here.cwd, record!.name, here.stateDir) : [];
+      return { ...r, seats: projectSeats.length ? projectSeats : r.seats, kind: "managed" as const };
+    }),
+    ...(await listVerifiedHubs()).map((h) => ({
+      kind: "hosted" as const,
+      id: h.name,
+      name: h.name,
+      human: h.human ?? "Corina",
+      updated: h.updated,
+      bytes: h.bytes,
+      live: h.live,
+      last: h.last,
+    })),
+  ].sort((a, b) => b.updated.getTime() - a.updated.getTime());
   const ctx: MenuContext = {
     roster: roster.seats,
     roles: roleList(),
@@ -331,11 +373,13 @@ async function runMenu(): Promise<void> {
     openrouterKey: process.env.OPENROUTER_API_KEY || loadSecrets().openrouterApiKey,
     skills: (await SkillLibrary.open({ cwd })).active,
     mcp: findMcpServers({ cwd }),
-    rooms: () => listRooms(cwd, { everywhere: true }),
-    transcript: readTranscript,
-    archive: archiveRoom,
+    rooms: pastRooms,
+    transcript: (room) => room.kind === "managed"
+      ? readManagedTranscript(room.id).flatMap((e) => e.kind === "message" ? [`#${e.id} [${sanitizeForTerminal(e.from)}]`, ...sanitizeForTerminal(e.text).split("\n"), ""] : [`#${e.id} ${sanitizeForTerminal(e.text)}`, ""])
+      : readHostedTranscript(room.name).flatMap((m) => [`#${m.id} [${sanitizeForTerminal(m.from)}] ${m.at}`, ...sanitizeForTerminal(m.text).split("\n"), ""]),
+    archive: (room) => archiveManagedRoom(room.id),
     prune: async () => {
-      const done = (await pruneRooms(cwd)).filter((r) => !r.skipped);
+      const done = (await pruneManagedRooms(cwd)).filter((r) => !r.skipped);
       return { saved: done.reduce((n, r) => n + r.saved, 0), rooms: done.length };
     },
     save: (s) => void saveSettings(s),
@@ -352,10 +396,17 @@ async function runMenu(): Promise<void> {
   if (result.action === "start") {
     const setup = result.settings;
     const seats = lineup([], undefined, setup.seats ?? []);
-    await runRoom(Room.freshName(cwd), seats, { ...defaults, tui: setup.tui ?? true }, setup);
+    const name = freshManagedName(cwd);
+    const saved = createManagedRoom(cwd, name);
+    await runRoom(name, seats, { ...defaults, tui: setup.tui ?? true }, setup, saved.id);
   } else if (result.action === "resume") {
-    const r = result;
-    await runRoom(r.name, lineup([], undefined, Room.savedSeats(r.cwd, r.name)), { ...defaults, cwd: r.cwd });
+    await runSavedRoom(result.id, result.seats ?? [], { ...defaults, cwd: result.cwd });
+  } else if (result.action === "host") {
+    const human = loadSettings().human ?? "Corina";
+    const name = result.name;
+    const live = readHubFile(name);
+    if (live && await probeHub(live)) await runAttachedHost(name, human);
+    else await runHost(name, human);
   }
 }
 
@@ -396,8 +447,8 @@ program
   .option("--branches", "also delete branches whose work is already merged (desks into their trunk, a trunk into your branch)")
   .option("--dry-run", "say what would happen, change nothing")
   .action(async (names: string[], opts: { branches?: boolean; dryRun?: boolean }) => {
-    const reports = await pruneRooms(process.cwd(), { names, branches: opts.branches, dryRun: opts.dryRun });
-    if (!reports.length) return console.log("no rooms here (.room/ is empty)");
+    const reports = await pruneManagedRooms(process.cwd(), { names, branches: opts.branches, dryRun: opts.dryRun });
+    if (!reports.length) return console.log("no managed rooms have worked in this directory");
     let total = 0;
     for (const r of reports) {
       total += r.saved;
@@ -423,31 +474,25 @@ roomOptions(
   program
     .command("start [seats...]")
     .description("Open a room with the named seats (nothing joins by default) and talk in a REPL")
-    .option("--name <name>", "room name (default: main, or main-2, main-3, ... if taken); state lives in .room/<name>/"),
+    .option("--name <name>", "room display name (default: main, or main-2, main-3, ... if taken here); history lives in the global Room config"),
 ).action(async (names: string[], opts: StartOptions & { name?: string }) => {
   const cwd = resolve(opts.cwd);
-  if (opts.name && Room.exists(cwd, opts.name)) {
-    console.error(`room: a room named "${opts.name}" exists here; continue it with: room resume ${opts.name}`);
+  if (opts.name && managedNameExists(cwd, opts.name)) {
+    console.error(`room: a room named "${opts.name}" exists here; find its ID with room → Past rooms`);
     process.exit(EXIT.CONFIG);
   }
-  const name = opts.name ?? Room.freshName(cwd);
-  const seats = lineup(names, opts.roomFile);
-  if (!opts.name && name !== "main") console.error(`room: opening a new room, "${name}" (room resume <name> continues an old one)`);
-  await runRoom(name, seats, opts);
+  const name = opts.name ?? freshManagedName(cwd);
+  const seats = lineup(names, opts.roomFile, [], cwd);
+  const saved = createManagedRoom(cwd, name);
+  if (!opts.name && name !== "main") console.error(`room: opening a new room, "${name}" (room resume <id> continues an old one)`);
+  await runRoom(name, seats, opts, undefined, saved.id);
 });
 
 roomOptions(
   program
-    .command("resume <name> [seats...]")
-    .description("Reopen a saved room: seats reattach to their sessions, or catch up from the transcript"),
-).action(async (name: string, names: string[], opts: StartOptions) => {
-  const cwd = resolve(opts.cwd);
-  if (!Room.exists(cwd, name)) {
-    console.error(`room: no saved room "${name}" in ${cwd} (looked for .room/${name}/state.json)`);
-    process.exit(EXIT.CONFIG);
-  }
-  await runRoom(name, lineup(names, opts.roomFile, Room.savedSeats(cwd, name)), opts);
-});
+    .command("resume <id> [seats...]")
+    .description("Continue a saved conversation in the current project (or --cwd); reattach this project's sessions when available"),
+).action(async (ref: string, names: string[], opts: StartOptions) => runSavedRoom(ref, names, opts));
 
 program
   .command("acp [seats...]")
@@ -470,11 +515,17 @@ program
       Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
     );
     const saved = withConfig(() => loadSettings());
+    const seatsFor = (cwd: string) => {
+      const selected = lineup(names, opts.roomFile, [], cwd);
+      return withPersonas(withRoles(selected, settingRoles(selected, saved)), saved);
+    };
     const server = serveAcp(stream, {
-      seats: withPersonas(withRoles(seats, settingRoles(seats, saved)), saved),
+      seats: seatsFor(process.cwd()),
+      resolveSeats: seatsFor,
       human: opts.human ?? saved.human ?? "Corina",
       skillLibrary: await SkillLibrary.open({ enabled: saved.shareSkills !== false }),
       shareMcp: findMcpServers().filter((m) => saved.shareMcp?.includes(m.name)),
+      resolveShareMcp: (cwd) => findMcpServers({ cwd }).filter((m) => saved.shareMcp?.includes(m.name)),
       git: opts.git ? undefined : false,
       desks: opts.desks,
       auto: opts.auto,

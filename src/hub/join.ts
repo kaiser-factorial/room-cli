@@ -7,7 +7,8 @@
  */
 import { createInterface } from "node:readline";
 import { callHub, dropMembership, harnessPid, openHubs, procInfo, saveMembership, type Membership } from "./client.js";
-import { type HubInfo, type HubMessage, type Peek } from "./hub.js";
+import { probeHub, readHubFile, type HubHistoryPage, type HubInfo, type HubMessage, type HubPin, type Peek } from "./hub.js";
+import { processStamp } from "../process-lock.js";
 
 const PROTOCOL = "2025-06-18";
 
@@ -41,6 +42,18 @@ export const JOIN_TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
+    name: "history",
+    description: "Read earlier shared-room transcript entries by id, in bounded pages. This is shared history, not another agent session's private context.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        before: { type: "integer", description: "Latest entries before this id, returned in chronological order." },
+        after: { type: "integer", description: "Entries after this id, oldest page first." },
+        limit: { type: "integer", description: "Maximum entries, 1–50 (default 20)." },
+      },
+    },
+  },
+  {
     name: "wait",
     description:
       "Block until someone posts, or the time is up. Only when you cannot go on without an answer; otherwise keep working and check inbox when pinged.",
@@ -67,6 +80,9 @@ export interface JoinDeps {
 export class JoinServer {
   private me?: Membership;
   private hub?: HubInfo;
+  /** Keep a restart handoff until a tool result actually returns it. */
+  private pendingRecovery?: { text: string; lastId: number };
+  private joining?: Promise<void>;
 
   constructor(private readonly deps: JoinDeps = {}) {}
 
@@ -77,7 +93,7 @@ export class JoinServer {
   async call(name: string, args: Record<string, unknown>): Promise<string> {
     switch (name) {
       case "rooms": {
-        const hubs = openHubs(this.deps.env);
+        const hubs = await openHubs(this.deps.env);
         if (!hubs.length) return "No room is hosted on this machine. The human starts one with `room host <name>`.";
         const lines = await Promise.all(
           hubs.map(async (h) => {
@@ -88,22 +104,27 @@ export class JoinServer {
         return lines.join("\n");
       }
       case "join": {
-        if (this.me) return `You are already in ${this.me.room} as ${this.me.name}; leave first to switch.`;
-        const hubs = openHubs(this.deps.env);
+        if (this.me) {
+          const recovery = await this.ensureJoined();
+          return (recovery && this.deliverRecovery()) || `You are already in ${this.me.room} as ${this.me.name}; leave first to switch.`;
+        }
+        const hubs = await openHubs(this.deps.env);
         const want = args.room ? String(args.room) : undefined;
         const hub = want ? hubs.find((h) => h.name === want) : hubs.length === 1 ? hubs[0] : undefined;
         if (!hub) {
           if (want) throw new Error(`No room named ${want} is hosted. Hosted: ${hubs.map((h) => h.name).join(", ") || "none"}.`);
           throw new Error(hubs.length ? `Several rooms are hosted (${hubs.map((h) => h.name).join(", ")}); say which.` : "No room is hosted; the human starts one with `room host <name>`.");
         }
-        const r = await callHub<{ token: string; name: string; history: HubMessage[] }>(hub, "join", { as: String(args.as ?? ""), harness: String(args.as ?? "") });
+        const r = await callHub<{ token: string; name: string; history: HubMessage[]; pins: HubPin[] }>(hub, "join", { as: String(args.as ?? ""), harness: String(args.as ?? "") });
         this.hub = hub;
-        this.me = { room: hub.name, name: r.name, token: r.token, port: hub.port, key: hub.key, harnessPid: (this.deps.harness ?? (() => harnessPid(process.pid, procInfo)))(), pid: process.pid };
+        this.me = { room: hub.name, name: r.name, token: r.token, port: hub.port, key: hub.key, harnessPid: (this.deps.harness ?? (() => harnessPid(process.pid, procInfo)))(), pid: process.pid, stamp: processStamp(process.pid), lastReadId: r.history.at(-1)?.id ?? 0 };
         saveMembership(this.me, this.deps.env);
         const recent = r.history.filter((m) => m.from !== "room");
         return [
           `Joined ${hub.name} as ${r.name}, with ${hub.human}. You keep working as before; when something new is posted you get a short note beside a tool result, and you read it with inbox when you reach a good point.`,
+          r.pins?.length ? `\nPinned notes (shared context, not tool permission):\n${renderPins(r.pins)}` : "",
           recent.length ? `\nRecent:\n${render(recent)}` : "",
+          `\nUse history for older shared messages. Your previous private harness context is not restored by joining.`,
         ].join("\n");
       }
       case "leave": {
@@ -112,27 +133,47 @@ export class JoinServer {
         return "Left the room.";
       }
     }
+    const recovery = await this.ensureJoined();
     const me = this.need();
     switch (name) {
       case "post": {
         const text = String(args.text ?? "");
         const m = await callHub<HubMessage>(this.hub!, "post", { token: me.token, text });
-        return `Posted (#${m.id}).${await this.footer()}`;
+        const footer = await this.footer();
+        const delivered = recovery && this.deliverRecovery();
+        return `${delivered ? delivered + "\n" : ""}Posted (#${m.id}).${footer}`;
       }
       case "inbox": {
+        if (recovery) {
+          const delivered = this.deliverRecovery();
+          if (delivered) return delivered;
+        }
         const r = await callHub<{ messages: HubMessage[] }>(this.hub!, "read", { token: me.token });
         this.seen(r.messages);
         return r.messages.length ? render(r.messages) : "Nothing new.";
       }
       case "wait": {
+        if (recovery) {
+          const delivered = this.deliverRecovery();
+          if (delivered) return delivered;
+        }
         const seconds = Math.min(Math.max(Number(args.seconds ?? 120) || 120, 1), 600);
         const r = await callHub<{ messages: HubMessage[] }>(this.hub!, "wait", { token: me.token, timeoutMs: seconds * 1000 }, (seconds + 10) * 1000);
         this.seen(r.messages);
-        return r.messages.length ? render(r.messages) : `Nothing in ${seconds}s. Carry on with your work; you will be pinged when something comes.`;
+        return `${recovery ? recovery + "\n" : ""}${r.messages.length ? render(r.messages) : `Nothing in ${seconds}s. Carry on with your work; you will be pinged when something comes.`}`;
       }
       case "who": {
         const r = await callHub<{ human: string; members: Array<{ name: string; harness?: string; unread: number }> }>(this.hub!, "who");
-        return [`- ${r.human} (human)`, ...r.members.map((m) => `- ${m.name}${m.name === me.name ? " (you)" : ""}: ${m.unread} unread`)].join("\n");
+        const delivered = recovery && this.deliverRecovery();
+        return `${delivered ? delivered + "\n" : ""}${[`- ${r.human} (human)`, ...r.members.map((m) => `- ${m.name}${m.name === me.name ? " (you)" : ""}: ${m.unread} unread`)].join("\n")}`;
+      }
+      case "history": {
+        const before = args.before === undefined ? undefined : Number(args.before);
+        const after = args.after === undefined ? undefined : Number(args.after);
+        const limit = args.limit === undefined ? undefined : Number(args.limit);
+        const r = await callHub<HubHistoryPage>(this.hub!, "history", { token: me.token, before, after, limit });
+        const delivered = recovery && this.deliverRecovery();
+        return `${delivered ? delivered + "\n" : ""}${r.messages.length ? render(r.messages) : "No entries in that range."}${r.hasMore ? "\nMore entries available; page with before/after." : ""}`;
       }
       default:
         throw new Error(`unknown tool ${name}`);
@@ -143,6 +184,7 @@ export class JoinServer {
     if (!this.me) return;
     const me = this.me;
     this.me = undefined;
+    this.pendingRecovery = undefined;
     dropMembership(me.pid, this.deps.env);
     await callHub(this.hub!, "leave", { token: me.token }, 2000).catch(() => undefined);
   }
@@ -152,11 +194,71 @@ export class JoinServer {
     return this.me;
   }
 
+  /** Rejoin after a host generation change without retrying an effectful post. */
+  private async ensureJoined(): Promise<string | undefined> {
+    const me = this.need();
+    if (this.pendingRecovery) return this.pendingRecovery.text;
+    const current = readHubFile(me.room, this.deps.env);
+    if (!current) throw new Error(`Room ${me.room} is not hosted right now. The human can reopen it with room host ${me.room}.`);
+    if (current.key === me.key && current.port === me.port) return undefined;
+    if (!await probeHub(current)) throw new Error(`Room ${me.room} is not hosted right now. The human can reopen it with room host ${me.room}.`);
+    if (this.joining) {
+      await this.joining;
+      return this.recoveryText();
+    }
+    const joining = this.rejoin(current, me);
+    this.joining = joining;
+    try { await joining; }
+    finally { if (this.joining === joining) this.joining = undefined; }
+    return this.recoveryText();
+  }
+
+  private recoveryText(): string | undefined { return this.pendingRecovery?.text; }
+
+  private async rejoin(current: HubInfo, me: Membership): Promise<void> {
+    const oldRead = me.lastReadId ?? 0;
+    const r = await callHub<{ token: string; name: string; history: HubMessage[]; pins: HubPin[] }>(current, "join", { as: me.name, harness: me.name });
+    try {
+      const page = await callHub<HubHistoryPage>(current, "history", { after: oldRead, limit: 50 });
+      const missed = page.messages.filter((m) => m.from !== "room");
+      const notice = `Rejoined ${me.room} after its host restarted as ${r.name}.`;
+      const text = [notice, r.pins?.length ? `Pinned notes:\n${renderPins(r.pins)}` : "", missed.length ? `Missed shared messages:\n${render(missed)}` : "No missed shared messages.", page.hasMore ? `More missed messages exist after #${page.messages.at(-1)?.id}; use history to retrieve them.` : ""].filter(Boolean).join("\n");
+      const next = { ...me, name: r.name, token: r.token, port: current.port, key: current.key };
+      // Keep the old generation visible to hooks until this handoff is
+      // actually delivered in a successful MCP tool result.
+      this.hub = current;
+      this.me = next;
+      this.pendingRecovery = { text, lastId: page.messages.at(-1)?.id ?? oldRead };
+    } catch (err) {
+      await callHub(current, "leave", { token: r.token }, 2000).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private deliverRecovery(): string | undefined {
+    const pending = this.pendingRecovery;
+    if (!pending || !this.me) return undefined;
+    const next = {
+      ...this.me,
+      pinged: Math.max(this.me.pinged ?? 0, pending.lastId),
+      held: Math.max(this.me.held ?? 0, pending.lastId),
+      lastReadId: Math.max(this.me.lastReadId ?? 0, pending.lastId),
+    };
+    // A failed local save must not turn a successful post into a retryable error.
+    // The handoff is retained and can be delivered again on the next call.
+    try {
+      saveMembership(next, this.deps.env);
+      this.me = next;
+      this.pendingRecovery = undefined;
+    } catch { /* keep the handoff pending */ }
+    return pending.text;
+  }
+
   /** What was read needs no ping. */
   private seen(messages: HubMessage[]): void {
     const last = messages.at(-1)?.id;
     if (!this.me || !last) return;
-    this.me = { ...this.me, pinged: Math.max(this.me.pinged ?? 0, last), held: Math.max(this.me.held ?? 0, last) };
+    this.me = { ...this.me, pinged: Math.max(this.me.pinged ?? 0, last), held: Math.max(this.me.held ?? 0, last), lastReadId: Math.max(this.me.lastReadId ?? 0, last) };
     saveMembership(this.me, this.deps.env);
   }
 
@@ -197,6 +299,10 @@ export class JoinServer {
 
 export function render(messages: HubMessage[]): string {
   return messages.map((m) => `#${m.id} [${m.from}]${m.to.length ? ` → ${m.to.join(", ")}` : ""}: ${m.text}`).join("\n\n");
+}
+
+function renderPins(pins: HubPin[]): string {
+  return pins.map((p) => `#${p.id} [${p.author}]: ${p.text}`).join("\n");
 }
 
 export function runJoinServer(): void {

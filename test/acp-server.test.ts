@@ -4,28 +4,33 @@
  * session update and answers permission requests from a script.
  */
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { newRoomName, promptText } from "../src/server/acp.js";
+import { managedTranscriptPath, readManagedRoom } from "../src/managed-store.js";
 import { FAKE_AGENT, TSX } from "./fixtures/index.js";
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "room.ts");
 
 const dirs: string[] = [];
 const procs: ChildProcess[] = [];
+const priorRoomConfigDir = process.env.ROOM_CONFIG_DIR;
 const tmp = (label: string) => {
   const d = mkdtempSync(join(tmpdir(), `room-acp-${label}-`));
   dirs.push(d);
   return d;
 };
+beforeEach(() => { process.env.ROOM_CONFIG_DIR = tmp("config"); });
 afterEach(() => {
   for (const p of procs.splice(0)) p.kill("SIGKILL");
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  if (priorRoomConfigDir === undefined) delete process.env.ROOM_CONFIG_DIR;
+  else process.env.ROOM_CONFIG_DIR = priorRoomConfigDir;
 });
 
 /** A roster of fake seats: `a` resumes via session/resume, `b` via session/load. */
@@ -121,7 +126,7 @@ describe("room acp", () => {
     const r = await ed.prompt(s.sessionId, ">> say hello from the room");
     expect(r.stopReason).toBe("end_turn");
     expect(r.text).toBe("**a>** hello from the room \n\n**b>** hello from the room ");
-    expect(existsSync(join(cwd, ".room", s.sessionId, "transcript.jsonl"))).toBe(true);
+    expect(existsSync(managedTranscriptPath(s.sessionId))).toBe(true);
 
     const seats = await ed.prompt(s.sessionId, "/seats");
     expect(seats.text).toMatch(/^```\n {2}room mode: sequential\n {2}a +mode default/);
@@ -184,7 +189,7 @@ describe("room acp", () => {
     expect(r.stopReason).toBe("cancelled");
     expect(Date.now() - started).toBeLessThan(4000);
     expect(r.text).toMatch(/\[room\] round cancelled/);
-    const transcript = readFileSync(join(cwd, ".room", sessionId, "transcript.jsonl"), "utf8")
+    const transcript = readFileSync(managedTranscriptPath(sessionId), "utf8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as { from: string; kind: string });
@@ -253,6 +258,32 @@ describe("room acp", () => {
     await expect(
       ed.agent.request(acp.methods.agent.session.load, { sessionId: "../../etc", cwd, mcpServers: [] }),
     ).rejects.toThrow(/not a room name/);
+    await ed.close();
+  }, 90_000);
+
+  it("switches an already loaded ACP room to the editor's current project and back", async () => {
+    const a = tmp("project-a");
+    const b = tmp("project-b");
+    const ed = await editor(roster(tmp("state")), ["--no-git"]);
+    const { sessionId } = await ed.agent.request(acp.methods.agent.session.new, { cwd: a, mcpServers: [] });
+    await ed.prompt(sessionId, "@a >> remember kiwi");
+    const first = readManagedRoom(sessionId)!;
+    const aSession = JSON.parse(readFileSync(join(first.episodes[0].stateDir, "state.json"), "utf8")).sessions.a;
+
+    await ed.agent.request(acp.methods.agent.session.load, { sessionId, cwd: b, mcpServers: [] });
+    await ed.settle();
+    expect((await ed.prompt(sessionId, "@a >> say current project B")).text).toContain("current project B");
+    const second = readManagedRoom(sessionId)!;
+    expect(second.episodes.map((episode) => episode.cwd)).toEqual([realpathSync(a), realpathSync(b)]);
+    const bSession = JSON.parse(readFileSync(join(second.episodes[1].stateDir, "state.json"), "utf8")).sessions.a;
+    expect(bSession).not.toBe(aSession);
+
+    await ed.agent.request(acp.methods.agent.session.resume, { sessionId, cwd: a, mcpServers: [] });
+    await ed.settle();
+    const returned = readManagedRoom(sessionId)!;
+    expect(returned.activeEpisodeId).toBe(returned.episodes[0].id);
+    expect(JSON.parse(readFileSync(join(returned.episodes[0].stateDir, "state.json"), "utf8")).sessions.a).toBe(aSession);
+    expect((await ed.prompt(sessionId, "@a >> say back in A")).text).toContain("back in A");
     await ed.close();
   }, 90_000);
 

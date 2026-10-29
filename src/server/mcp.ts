@@ -18,7 +18,7 @@ export interface RoomTools {
   inbox(seat: string): string;
   post(seat: string, text: string): string | Promise<string>;
   status(seat: string): string;
-  show(seat: string, args: { id?: number; from?: string; last?: number }): string;
+  show(seat: string, args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string;
   diff(seat: string, args: { seat?: string }): Promise<string>;
   skills(seat: string, args: { query?: string; harness?: string; marketplace?: string; offset?: number }): string;
   skill(seat: string, name: string, source?: string): string;
@@ -55,13 +55,16 @@ export const TOOLS = [
   {
     name: "show",
     description:
-      "Transcript entries in full, with their tool calls: one by id, or the last few (optionally from one speaker).",
+      "Transcript entries in full, with their tool calls: one by id, recent entries, or a bounded page before/after an entry id.",
     inputSchema: {
       type: "object",
       properties: {
         id: { type: "number", description: "Entry id" },
         from: { type: "string", description: "Only entries from this speaker" },
         last: { type: "number", description: "How many recent entries (default 5, max 50)" },
+        before: { type: "integer", description: "Entries before this id, newest page first" },
+        after: { type: "integer", description: "Entries after this id, oldest page first" },
+        limit: { type: "integer", description: "Page size (max 50)" },
       },
     },
   },
@@ -203,7 +206,7 @@ export class RoomMcp {
       case "status":
         return this.tools.status(seat);
       case "show":
-        return this.tools.show(seat, { id: num(a.id), from: str(a.from), last: num(a.last) });
+        return this.tools.show(seat, { id: num(a.id), from: str(a.from), last: num(a.last), before: num(a.before), after: num(a.after), limit: num(a.limit) });
       case "diff":
         return this.tools.diff(seat, { seat: str(a.seat) });
       case "skills":

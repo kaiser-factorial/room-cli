@@ -2,7 +2,7 @@
  * The canonical room transcript: one JSON object per line, append-only.
  * Seats never read this file; the room reads it to build each seat's delta.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { dirname } from "node:path";
 import type { Step } from "./activity.js";
@@ -21,6 +21,8 @@ export interface Entry {
   steps?: { seat: string; items: Step[] };
   /** Older rooms: the turn's tool calls, unordered. Read, no longer written. */
   activity?: { seat: string; lines: string[] };
+  /** Room-owned native context key; never a provider session id. */
+  contextId?: string;
 }
 
 export class Transcript {
@@ -34,7 +36,7 @@ export class Transcript {
     const t = new Transcript(path);
     // An archived room: unpack its transcript to go on appending.
     if (!existsSync(path) && existsSync(path + ".gz")) {
-      writeFileSync(path, gunzipSync(readFileSync(path + ".gz")));
+      writeFileSync(path, gunzipSync(readFileSync(path + ".gz")), { mode: 0o600 });
       rmSync(path + ".gz");
     }
     if (existsSync(path)) {
@@ -51,6 +53,7 @@ export class Transcript {
     } else {
       mkdirSync(dirname(path), { recursive: true });
     }
+    if (existsSync(path)) chmodSync(path, 0o600);
     return t;
   }
 
@@ -58,11 +61,12 @@ export class Transcript {
     return this.entries.length ? this.entries[this.entries.length - 1].id : 0;
   }
 
-  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"]): Entry {
+  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"], contextId?: string): Entry {
     const entry: Entry = { id: this.last + 1, ts: new Date().toISOString(), from, kind, text };
     if (steps?.items.some((i) => "tool" in i)) entry.steps = steps;
+    if (contextId) entry.contextId = contextId;
     this.entries.push(entry);
-    appendFileSync(this.path, JSON.stringify(entry) + "\n");
+    appendFileSync(this.path, JSON.stringify(entry) + "\n", { mode: 0o600 });
     return entry;
   }
 
@@ -92,16 +96,19 @@ export function neutralizeLabels(text: string): string {
  * The seat's own entries are skipped: its harness already holds them.
  * `trusted` names whose text is rendered verbatim (the human, the room).
  */
-export function renderDelta(entries: Entry[], forSeat: string, trusted: string[] = []): string {
+export function renderDelta(entries: Entry[], forSeat: string, trusted: string[] = [], currentContextId?: string, includeUnscopedOwn = false, includeEntryIds = false): string {
   const lines: string[] = [];
   for (const e of entries) {
-    if (e.activity && e.activity.seat !== forSeat) {
+    const ownContext = e.from === forSeat && (currentContextId === undefined || e.contextId === currentContextId || (!e.contextId && !includeUnscopedOwn));
+    const skipOwn = ownContext && (e.kind === "message" || e.kind === "pass");
+    if (includeEntryIds && !skipOwn) lines.push(`[room]: Transcript entry #${e.id}`);
+    if (e.activity && (e.activity.seat !== forSeat || !ownContext)) {
       lines.push(`[room]: ${e.activity.seat}'s tool calls this turn:\n${e.activity.lines.map((l) => `  - ${l}`).join("\n")}`);
     }
-    if (e.from === forSeat && (e.kind === "message" || e.kind === "pass")) continue;
+    if (skipOwn) continue;
     // Another seat's turn with tool calls reads in the order it happened: each call is
     // the room's line, what the seat said between them is the seat's.
-    if (e.steps && e.steps.seat !== forSeat) {
+    if (e.steps && (e.steps.seat !== forSeat || !ownContext)) {
       const seat = e.steps.seat;
       const own = e.kind === "message" && e.from === seat;
       const turn = e.steps.items

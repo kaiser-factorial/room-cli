@@ -20,6 +20,7 @@ export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/sequential", description: "Seats answer in turn" },
   { name: "/seats", description: "Seats, session modes, and what is queued" },
   { name: "/role", args: "<seat> [id|none]", description: "Show roles, or give a seat a role (/role alone lists them)" },
+  { name: "/pin", args: "[add <text>|list|remove <id>]", description: "Keep human notes in the handoff to future sessions" },
   { name: "/cap", args: "[n|+n|off]", description: "Limit seat-to-seat wakes; +n releases held hand-offs" },
   { name: "/mod", args: "[off|you|auto|<model>]", description: "Choose the moderator for room limits" },
   { name: "/wake", args: "all|last", description: "Who an untagged message wakes: everyone or the last speaker" },
@@ -85,6 +86,29 @@ export async function runCommand(room: Room, text: string, out: CommandOutput): 
       } catch (err) {
         out(`  ${(err as Error).message}`);
       }
+      return;
+    }
+    case "/pin": {
+      const [action, value] = args;
+      if (!action || action === "list") {
+        const pins = room.listPins();
+        out(pins.length ? pins.map((pin) => `  #${pin.id} ${pin.text}`).join("\n") : "  no pinned notes");
+        return;
+      }
+      if (action === "add") {
+        const note = text.trim().replace(/^\/pin\s+add(?:\s+|$)/, "").trim();
+        if (!note) return out("  usage: /pin add <text>");
+        const pin = room.addPin(note);
+        out(`  pinned #${pin.id}: ${pin.text}`);
+        return;
+      }
+      if (action === "remove") {
+        const id = Number(value);
+        if (!Number.isSafeInteger(id) || id < 1 || args.length !== 2) return out("  usage: /pin remove <id>");
+        out(room.removePin(id) ? `  removed pin #${id}` : `  no pin #${id}`);
+        return;
+      }
+      out("  usage: /pin add <text>, /pin list, or /pin remove <id>");
       return;
     }
     case "/cap": {

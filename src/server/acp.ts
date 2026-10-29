@@ -11,13 +11,15 @@
  * becomes a `session/request_permission` to the editor. The room's own
  * sequential and parallel modes are offered as session modes.
  *
- * The ACP session id is the room name, so `session/load` and
- * `session/resume` reopen `.room/<name>/` and reattach the seats. stdout is
- * the wire: nothing else may write to it.
+ * The ACP session id is the room's global id. `session/load` and
+ * `session/resume` reopen it in the editor's current project and reattach
+ * that project's seats when available. stdout is the wire.
  */
+import { realpathSync } from "node:fs";
 import type { McpServerEntry, Skill } from "../discover.js";
 import * as acp from "@agentclientprotocol/sdk";
 import { COMMAND_HELP, runCommand } from "../commands.js";
+import { createManagedRoom, resolveManagedRoom } from "../managed-store.js";
 import type { HumanChoice } from "../permissions.js";
 import { Room, type RoomMode, type RoomUI } from "../room.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent, ToolContentView } from "../seat/types.js";
@@ -28,11 +30,14 @@ import { sanitizeForTerminal } from "../ui/repl.js";
 
 export interface AcpServerOptions {
   seats: SeatConfig[];
+  /** Resolve the selected seats against the editor's current project roster. */
+  resolveSeats?: (cwd: string) => SeatConfig[];
   human: string;
   /** Skills and MCP servers shared with every seat (see the menu's Skills & MCP). */
   skills?: Skill[];
   skillLibrary?: SkillLibrary;
   shareMcp?: McpServerEntry[];
+  resolveShareMcp?: (cwd: string) => McpServerEntry[];
   /** Commit per turn on a `room/<name>` branch. Default: when the session's cwd is a repo. */
   git?: boolean;
   /** A worktree per seat. Default: with git. */
@@ -69,6 +74,7 @@ const COMMANDS: acp.AvailableCommand[] = [
   { name: "parallel", description: "Every seat answers at once; file changes are refused" },
   { name: "sequential", description: "Seats answer one at a time" },
   { name: "role", description: "Give a seat a role from the presets; alone, list them", input: { hint: "<seat> [id|none]" } },
+  { name: "pin", description: "Keep human notes in the handoff to future sessions", input: { hint: "add <text>|list|remove <id>" } },
   { name: "cap", description: "Seat-to-seat wakes per thread; +n lets a paused thread go on", input: { hint: "[n|+n|off]" } },
   { name: "check", description: "A command that must pass in a desk before its work lands", input: { hint: "<command>|off" } },
   { name: "mute", description: "Untagged messages skip a seat (@seat still wakes it)", input: { hint: "<seat>" } },
@@ -120,15 +126,21 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
     return { room, ui };
   };
 
-  /** Open (or reopen) the room named `name` in `cwd` and start its seats. */
+  /** Open a globally identified conversation in the editor's current workspace. */
   async function openRoom(name: string, cwd: string, isNew: boolean): Promise<{ room: Room; ui: AcpServerUI }> {
     const ui = new AcpServerUI(client, name, log);
     let room: Room | undefined;
     try {
+      const seats = opts.resolveSeats?.(cwd) ?? opts.seats;
+      const skillLibrary = opts.skillLibrary ? await SkillLibrary.open({ ...opts.skillLibrary.where, cwd, enabled: opts.skillLibrary.enabled }) : undefined;
+      const shareMcp = opts.resolveShareMcp?.(cwd) ?? opts.shareMcp;
+      const saved = isNew ? createManagedRoom(cwd, name, process.env, name) : resolveManagedRoom(name);
+      if (!saved) throw new Error(`no saved room "${name}"`);
       room = await Room.open({
-        name,
+        name: saved.name,
         cwd,
-        seats: opts.seats,
+        managed: { id: saved.id },
+        seats,
         human: opts.human,
         ui,
         git: opts.git,
@@ -140,8 +152,8 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
         turnTimeoutMs: opts.turnTimeoutMs,
         makeSeat: opts.makeSeat,
         skills: opts.skills,
-        skillLibrary: opts.skillLibrary ? await SkillLibrary.open({ ...opts.skillLibrary.where, cwd, enabled: opts.skillLibrary.enabled }) : undefined,
-        shareMcp: opts.shareMcp,
+        skillLibrary,
+        shareMcp,
       });
       // An editor has no way to ask about a limit: a model decides when OPENROUTER_API_KEY is set, else limits hold.
       room.useModerator(process.env.OPENROUTER_API_KEY ? "auto" : "off");
@@ -164,9 +176,15 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
     // The id names a directory and a branch; only ever a name this server could have made.
     if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) throw acp.RequestError.invalidParams({ sessionId }, `not a room name: ${sessionId}`);
     let open = rooms.get(sessionId) && uis.get(sessionId) ? roomFor(sessionId) : undefined;
+    if (open && open.room.opts.cwd !== realpathSync(cwd)) {
+      await open.room.stop();
+      rooms.delete(sessionId);
+      uis.delete(sessionId);
+      open = undefined;
+    }
     if (!open) {
-      if (!Room.exists(cwd, sessionId)) {
-        throw acp.RequestError.invalidParams({ sessionId, cwd }, `no saved room "${sessionId}" in ${cwd}`);
+      if (!resolveManagedRoom(sessionId)) {
+        throw acp.RequestError.invalidParams({ sessionId, cwd }, `no saved room "${sessionId}"`);
       }
       open = await openRoom(sessionId, cwd, false);
     }

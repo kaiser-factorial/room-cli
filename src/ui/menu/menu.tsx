@@ -9,16 +9,47 @@
  */
 import { Box, Text, useApp, useInput } from "ink";
 import TextInput from "ink-text-input";
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { skillLabel, originsOf } from "../../skills.js";
 import type { McpServerEntry, Skill } from "../../discover.js";
-import { humanBytes, type RoomSummary } from "../../history.js";
+import { humanBytes } from "../../history.js";
 import { DEFAULT_MODERATOR_MODEL } from "../../moderator.js";
 import type { SeatConfig } from "../../seat/types.js";
 import { maskKey, type Settings } from "../../settings.js";
-import type { Entry } from "../../transcript.js";
 
-export type MenuResult = { action: "start"; settings: Settings } | { action: "resume"; cwd: string; name: string } | { action: "quit" };
+/** The global history has two kinds of rooms with different reopen semantics. */
+export type ManagedPastRoomSummary = {
+  kind: "managed";
+  id: string;
+  name: string;
+  cwd: string;
+  started?: string;
+  seats: string[];
+  updated: Date;
+  bytes: number;
+  archived: boolean;
+  desks: number;
+  last?: string;
+};
+
+export type HostedPastRoomSummary = {
+  kind: "hosted";
+  id: string;
+  name: string;
+  human: string;
+  updated: Date;
+  bytes: number;
+  live: boolean;
+  last?: string;
+};
+
+export type PastRoomSummary = ManagedPastRoomSummary | HostedPastRoomSummary;
+
+export type MenuResult =
+  | { action: "start"; settings: Settings }
+  | { action: "resume"; id: string; cwd: string; seats?: string[] }
+  | { action: "host"; name: string; live: boolean }
+  | { action: "quit" };
 
 export interface MenuContext {
   roster: SeatConfig[];
@@ -30,9 +61,10 @@ export interface MenuContext {
   openrouterKey?: string;
   skills: Skill[];
   mcp: McpServerEntry[];
-  rooms: () => RoomSummary[];
-  transcript: (cwd: string, name: string) => Entry[];
-  archive: (cwd: string, name: string) => Promise<{ saved: number }>;
+  rooms: () => PastRoomSummary[] | Promise<PastRoomSummary[]>;
+  /** Rendered transcript lines for either kind of room. */
+  transcript: (room: PastRoomSummary) => string[];
+  archive: (room: ManagedPastRoomSummary) => Promise<{ saved: number }>;
   /** Archive every idle room in this directory. */
   prune?: () => Promise<{ saved: number; rooms: number }>;
   save: (s: Settings) => void;
@@ -40,7 +72,7 @@ export interface MenuContext {
   cwd: string;
 }
 
-type Screen = "home" | "start" | "configure" | "moderator" | "skills" | "rooms" | "room" | "view";
+type Screen = "home" | "start" | "configure" | "moderator" | "skills" | "rooms" | "room" | "resumeSeats" | "view";
 
 interface Editing {
   label: string;
@@ -60,15 +92,43 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   const [key, setKey] = useState<string | undefined>(ctx.openrouterKey);
   const [editing, setEditing] = useState<Editing | undefined>();
   const [note, setNote] = useState<string | undefined>(ctx.firstRun ? "Welcome. Choose Start room, then Configure room to pick your seats." : undefined);
-  const [rooms, setRooms] = useState<RoomSummary[]>(() => ctx.rooms());
-  const [picked, setPicked] = useState<RoomSummary | undefined>();
+  const initialRooms = useMemo(() => ctx.rooms(), []);
+  const [rooms, setRooms] = useState<PastRoomSummary[]>(() => Array.isArray(initialRooms) ? initialRooms : []);
+  const [loadingRooms, setLoadingRooms] = useState(!Array.isArray(initialRooms));
+  const roomsRequest = useRef(0);
+  useEffect(() => {
+    if (!Array.isArray(initialRooms)) {
+      const request = ++roomsRequest.current;
+      void initialRooms.then((fresh) => {
+        if (request === roomsRequest.current) { setRooms(fresh); setLoadingRooms(false); }
+      }).catch((err) => { if (request === roomsRequest.current) { setLoadingRooms(false); setNote((err as Error).message); } });
+    }
+  }, [initialRooms]);
+  const [picked, setPicked] = useState<PastRoomSummary | undefined>();
+  const [resumeDraft, setResumeDraft] = useState<{ id: string; cwd: string; missing: string[]; seats: string[] } | undefined>();
   const [scroll, setScroll] = useState(0);
 
   const finish = (r: MenuResult) => {
     onDone(r);
     exit();
   };
+  const refreshRooms = (after?: (fresh: PastRoomSummary[]) => void) => {
+    const request = ++roomsRequest.current;
+    const loaded = ctx.rooms();
+    const show = (fresh: PastRoomSummary[]) => {
+      if (request !== roomsRequest.current) return;
+      setRooms(fresh);
+      setLoadingRooms(false);
+      after?.(fresh);
+    };
+    if (Array.isArray(loaded)) show(loaded);
+    else {
+      setLoadingRooms(true);
+      void loaded.then(show).catch((err) => { if (request === roomsRequest.current) { setLoadingRooms(false); setNote((err as Error).message); } });
+    }
+  };
   const go = (s: Screen) => {
+    if (s === "rooms") refreshRooms();
     setScreen(s);
     setCursor(0);
     setNote(undefined);
@@ -83,6 +143,16 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     const missing = s.seats.filter((name) => !ctx.roster.some((seat) => seat.name === name));
     if (missing.length) return setNote(`Seats unavailable in this roster: ${missing.join(", ")}. Choose Configure room to pick available seats.`);
     finish({ action: "start", settings: s });
+  };
+  const resumeManaged = (room: ManagedPastRoomSummary, cwd: string) => {
+    // The menu's roster was loaded for its own cwd. A different target's roster
+    // is resolved by the caller, not assumed to match this one.
+    if (cwd !== ctx.cwd) return finish({ action: "resume", id: room.id, cwd });
+    const available = new Set(ctx.roster.map((seat) => seat.name));
+    const missing = room.seats.filter((seat) => !available.has(seat));
+    if (!missing.length) return finish({ action: "resume", id: room.id, cwd });
+    setResumeDraft({ id: room.id, cwd, missing, seats: room.seats.filter((seat) => available.has(seat)) });
+    go("resumeSeats");
   };
   const configure = () => {
     setDraft(structuredClone(settings));
@@ -114,7 +184,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         label: "Start room",
         enter: () => go("start"),
       },
-      { label: `Past rooms (${rooms.length})`, enter: () => go("rooms") },
+      { label: loadingRooms ? "Past rooms (loading…)" : `Past rooms (${rooms.length})`, enter: () => go("rooms") },
       { label: `Moderator: ${modSpec === "auto" ? `auto (${key ? "OpenRouter" : "you, no key yet"})` : modSpec}`, enter: () => go("moderator") },
       { label: `Skills & MCP (${ctx.skills.length} skills, ${ctx.mcp.length} servers)`, enter: () => go("skills") },
       { label: "Quit", enter: () => finish({ action: "quit" }) },
@@ -277,20 +347,22 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     title = "Past rooms";
     rows = [
       ...rooms.map((r): Row => ({
-        label: `${r.name.padEnd(12)} ${ago(r.updated).padEnd(9)} ${r.seats.join(", ").padEnd(22)} ${humanBytes(r.bytes).padStart(8)}${r.archived ? " archived" : ""}${r.cwd !== ctx.cwd ? `  ${shortPath(r.cwd)}` : ""}`,
+        label: r.kind === "managed"
+          ? `${r.name.padEnd(12)} managed  ${ago(r.updated).padEnd(9)} ${r.seats.join(", ").padEnd(18)} ${humanBytes(r.bytes).padStart(8)}${r.archived ? " archived" : ""}  ${shortPath(r.cwd)}  #${r.id}`
+          : `${r.name.padEnd(12)} shared   ${ago(r.updated).padEnd(9)} ${(r.live ? "live" : "closed").padEnd(18)} ${humanBytes(r.bytes).padStart(8)}  #${r.id}`,
         hint: r.last ? truncate(r.last, 90) : undefined,
         enter: () => {
           setPicked(r);
           go("room");
         },
       })),
-      ...(ctx.prune && rooms.some((r) => r.cwd === ctx.cwd && (!r.archived || r.desks))
+      ...(ctx.prune && rooms.some((r) => r.kind === "managed" && r.cwd === ctx.cwd && (!r.archived || r.desks))
         ? [
             {
-              label: "Archive every idle room here (transcripts gzipped, worktrees removed, nothing lost)",
+              label: "Archive every idle managed room here (transcripts gzipped, worktrees removed, branches kept)",
               enter: () =>
                 void ctx.prune!().then(({ saved, rooms: n }) => {
-                  setRooms(ctx.rooms());
+                  refreshRooms();
                   setNote(`Archived ${n} room${n === 1 ? "" : "s"}; freed ${humanBytes(saved)}.`);
                 }),
             } as Row,
@@ -298,33 +370,68 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         : []),
       { label: "Back", enter: () => go("home") },
     ];
-    if (!rooms.length) body = <Text dimColor>No rooms yet.</Text>;
-  } else if (screen === "room" && picked) {
-    title = `${picked.name} (${shortPath(picked.cwd)})`;
+    if (!rooms.length) body = <Text dimColor>{loadingRooms ? "Loading past rooms…" : "No rooms yet."}</Text>;
+  } else if (screen === "room" && picked?.kind === "managed") {
+    const managed = picked;
+    title = `${managed.name} (managed room #${managed.id})`;
     body = (
       <Text dimColor>
-        {`${picked.seats.join(", ")} · started ${picked.started?.slice(0, 16).replace("T", " ") ?? "?"} · ${humanBytes(picked.bytes)}${picked.desks ? ` · ${picked.desks} desk worktrees on disk` : ""}`}
+        {`${managed.seats.join(", ")} · last workspace ${shortPath(managed.cwd)} · started ${managed.started?.slice(0, 16).replace("T", " ") ?? "?"} · ${humanBytes(managed.bytes)}${managed.desks ? ` · ${managed.desks} desk worktrees on disk` : ""}`}
       </Text>
     );
     rows = [
-      { label: "Read it", enter: () => (setScroll(Number.MAX_SAFE_INTEGER), setScreen("view")) },
-      { label: "Resume it", enter: () => finish({ action: "resume", cwd: picked.cwd, name: picked.name }) },
+      { label: "Read transcript", enter: () => (setScroll(Number.MAX_SAFE_INTEGER), setScreen("view")) },
+      { label: `Resume here in ${shortPath(ctx.cwd)}`, enter: () => resumeManaged(managed, ctx.cwd) },
+      ...(managed.cwd === ctx.cwd ? [] : [{ label: `Resume in last workspace ${shortPath(managed.cwd)}`, enter: () => resumeManaged(managed, managed.cwd) }]),
       {
-        label: picked.archived && !picked.desks ? "Archived" : "Archive: gzip the transcript, remove desk worktrees (branches stay)",
+        label: managed.archived && !managed.desks ? "Archived" : "Archive: gzip the transcript, remove desk worktrees (branches stay)",
         enter: () =>
-          void ctx.archive(picked.cwd, picked.name).then(({ saved }) => {
-            const fresh = ctx.rooms();
-            setRooms(fresh);
-            setPicked(fresh.find((r) => r.cwd === picked.cwd && r.name === picked.name));
+          void ctx.archive(managed).then(({ saved }) => {
+            refreshRooms((fresh) => setPicked(fresh.find((r) => r.kind === "managed" && r.id === managed.id)));
             setNote(`Archived; freed ${humanBytes(saved)}. Resume unpacks it.`);
           }, (err: Error) => setNote(`Not archived: ${err.message}`)),
       },
       { label: "Back", enter: () => go("rooms") },
     ];
+  } else if (screen === "room" && picked?.kind === "hosted") {
+    const hosted = picked;
+    title = `${hosted.name} (shared room)`;
+    body = (
+      <Text dimColor>
+        {`#${hosted.id} · hosted by ${hosted.human} · ${hosted.live ? "live" : "closed"} · ${humanBytes(hosted.bytes)}`}
+      </Text>
+    );
+    rows = [
+      { label: "Read transcript", enter: () => (setScroll(Number.MAX_SAFE_INTEGER), setScreen("view")) },
+      {
+        label: hosted.live ? "Open shared room (attach to live host)" : "Open shared room (rehost saved transcript)",
+        enter: () => finish({ action: "host", name: hosted.name, live: hosted.live }),
+      },
+      { label: "Back", enter: () => go("rooms") },
+    ];
+  } else if (screen === "resumeSeats" && resumeDraft) {
+    title = `Choose seats for ${picked?.name ?? "room"}`;
+    body = <Text dimColor>{`Unavailable in this project's roster: ${resumeDraft.missing.join(", ")}. Pick the seats to use here.`}</Text>;
+    rows = [
+      ...ctx.roster.map((seat): Row => ({
+        label: `${resumeDraft.seats.includes(seat.name) ? "[x]" : "[ ]"} ${seat.name}`,
+        hint: "space: select or remove",
+        space: () => setResumeDraft((draft) => draft && ({
+          ...draft,
+          seats: draft.seats.includes(seat.name) ? draft.seats.filter((n) => n !== seat.name) : [...draft.seats, seat.name],
+        })),
+      })),
+      {
+        label: "Resume with selected seats",
+        enter: () => resumeDraft.seats.length
+          ? finish({ action: "resume", id: resumeDraft.id, cwd: resumeDraft.cwd, seats: resumeDraft.seats })
+          : setNote("Choose at least one available seat to resume this room."),
+      },
+      { label: "Back", enter: () => go("room") },
+    ];
   }
 
-  const view = screen === "view" && picked ? ctx.transcript(picked.cwd, picked.name) : [];
-  const viewLines = view.flatMap((e) => (e.kind === "message" ? [`[${e.from}]`, ...e.text.split("\n"), ""] : e.kind === "pass" ? [`[${e.from}] passed`, ""] : [`  ${e.text}`, ""]));
+  const viewLines = screen === "view" && picked ? ctx.transcript(picked) : [];
   const page = 20;
   const top = Math.max(0, Math.min(scroll, viewLines.length - page));
 
@@ -347,7 +454,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     else if (input === " ") (rows[cursor]?.space ?? rows[cursor]?.enter)?.();
     else if (k.leftArrow) rows[cursor]?.cycle?.(-1);
     else if (k.rightArrow) rows[cursor]?.cycle?.(1);
-    else if (k.escape) go(screen === "room" ? "rooms" : screen === "configure" ? "start" : "home");
+    else if (k.escape) go(screen === "room" ? "rooms" : screen === "resumeSeats" ? "room" : screen === "configure" ? "start" : "home");
     else if (input === "q" && screen === "home") finish({ action: "quit" });
   });
 

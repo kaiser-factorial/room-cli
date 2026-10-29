@@ -10,9 +10,10 @@
  * where it left off.
  */
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import { acquireProcessClaim, activeProcessClaim, processOwnerStatus, processStamp } from "../process-lock.js";
 import { configDir } from "../settings.js";
 
 export interface HubMessage {
@@ -24,12 +25,39 @@ export interface HubMessage {
   to: string[];
 }
 
+/** A note pinned by the human, backed by an entry in the shared transcript. */
+export interface HubPin {
+  id: number;
+  text: string;
+  at: string;
+  author: string;
+}
+
+export interface HostedSummary {
+  name: string;
+  human?: string;
+  live: boolean;
+  updated: Date;
+  bytes: number;
+  count: number;
+  last?: string;
+}
+
+export interface HubHistoryPage {
+  messages: HubMessage[];
+  hasMore: boolean;
+  lastId: number;
+}
+
 export interface HubInfo {
   name: string;
   port: number;
   key: string;
   pid: number;
   human: string;
+  /** Start identity and ownership token of the process that wrote this descriptor. */
+  stamp?: string;
+  ownerToken?: string;
 }
 
 interface Member {
@@ -52,6 +80,125 @@ export interface Peek {
 
 export const hubsDir = (env: NodeJS.ProcessEnv = process.env) => join(configDir(env), "hubs");
 export const hubFile = (name: string, env: NodeJS.ProcessEnv = process.env) => join(hubsDir(env), `${name}.json`);
+const safeName = (name: string) => /^[\w.-]+$/.test(name) && name !== "." && name !== ".." && name !== "members";
+const hubLog = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "transcript.jsonl");
+const pinsFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "pins.json");
+const metaFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "meta.json");
+const ownerFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "owner.json");
+const reclaimFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "owner.reclaim.json");
+const MAX_PINS = 20;
+const MAX_PIN_CHARS = 500;
+const MAX_POST_CHARS = 4000;
+
+interface Owner { pid: number; stamp?: string; token: string }
+
+function readOwner(path: string): Owner | undefined {
+  try {
+    const o = JSON.parse(readFileSync(path, "utf8")) as Owner;
+    return Number.isSafeInteger(o.pid) && typeof o.token === "string" ? o : undefined;
+  } catch { return undefined; }
+}
+
+/** A saved PID alone is not evidence that the same room process still owns it. */
+export function liveHub(info: HubInfo, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!safeName(info.name) || !info.stamp || !info.ownerToken || processOwnerStatus(info) !== "live") return false;
+  const owner = readOwner(ownerFile(info.name, env));
+  return owner?.pid === info.pid && owner.stamp === info.stamp && owner.token === info.ownerToken
+    && activeProcessClaim(join(hubsDir(env), info.name), "host");
+}
+
+/** Challenge the endpoint with its saved key, including older hosts without stamped descriptors. */
+export function probeHub(info: Pick<HubInfo, "port" | "key">, timeoutMs = 1200): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!Number.isSafeInteger(info.port) || info.port < 1 || info.port > 65535 || typeof info.key !== "string") return resolve(false);
+    const req = request({ host: "127.0.0.1", port: info.port, path: "/api", method: "POST", timeout: timeoutMs }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("error", () => resolve(false));
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => {
+        try {
+          const answer = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { human?: string; members?: unknown };
+          resolve(res.statusCode === 200 && typeof answer.human === "string" && Array.isArray(answer.members));
+        } catch { resolve(false); }
+      });
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve(false));
+    req.end(JSON.stringify({ op: "who", key: info.key }));
+  });
+}
+
+/** Saved hosts remain visible after the process hosting one has exited. */
+export function listSavedHubs(env: NodeJS.ProcessEnv = process.env): HostedSummary[] {
+  const dir = hubsDir(env);
+  if (!existsSync(dir)) return [];
+  const names = new Set<string>();
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory() && safeName(entry.name) && entry.name !== "members") names.add(entry.name);
+    if (entry.isFile() && entry.name.endsWith(".json") && safeName(entry.name.slice(0, -5))) names.add(entry.name.slice(0, -5));
+  }
+  return [...names].map((name) => {
+    const info = readHubFile(name, env);
+    let savedHuman: string | undefined;
+    try { savedHuman = (JSON.parse(readFileSync(metaFile(name, env), "utf8")) as { human?: string }).human; }
+    catch { /* older rooms have no metadata */ }
+    const live = Boolean(info && liveHub(info, env));
+    const log = hubLog(name, env);
+    const messages = readHostedTranscript(name, env);
+    const file = existsSync(log) ? statSync(log) : undefined;
+    const meta = metaFile(name, env);
+    return {
+      name,
+      human: info?.human ?? savedHuman,
+      live,
+      updated: file?.mtime ?? (existsSync(meta) ? statSync(meta).mtime : new Date(0)),
+      bytes: file?.size ?? 0,
+      count: messages.length,
+      last: messages.filter((m) => m.from !== "room").at(-1)?.text.replace(/\s+/g, " ").slice(0, 120),
+    };
+  }).sort((a, b) => b.updated.getTime() - a.updated.getTime());
+}
+
+/** Past rooms checks the keyed endpoint, so PID reuse or unavailable `ps` cannot mislabel a live host. */
+export async function listVerifiedHubs(env: NodeJS.ProcessEnv = process.env): Promise<HostedSummary[]> {
+  const saved = listSavedHubs(env);
+  return Promise.all(saved.map(async (summary) => {
+    const info = readHubFile(summary.name, env);
+    return { ...summary, live: info ? await probeHub(info) : false };
+  }));
+}
+
+export function readHostedTranscript(name: string, env: NodeJS.ProcessEnv = process.env): HubMessage[] {
+  if (!safeName(name)) throw new Error(`invalid hosted room name "${name}"`);
+  const log = hubLog(name, env);
+  if (!existsSync(log)) return [];
+  const out: HubMessage[] = [];
+  for (const line of readFileSync(log, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const m = JSON.parse(line) as HubMessage;
+      if (Number.isSafeInteger(m.id) && typeof m.from === "string" && typeof m.text === "string" && Array.isArray(m.to)) out.push(m);
+    } catch { /* a torn last line */ }
+  }
+  return out;
+}
+
+export function readHostedPins(name: string, env: NodeJS.ProcessEnv = process.env): HubPin[] {
+  if (!safeName(name)) throw new Error(`invalid hosted room name "${name}"`);
+  try {
+    const raw = JSON.parse(readFileSync(pinsFile(name, env), "utf8"));
+    if (!Array.isArray(raw)) return [];
+    // Older pins lacked an author. Their transcript entry records who pinned
+    // them, even if a later host starts the room under a different name.
+    const authors = new Map(readHostedTranscript(name, env).map((m) => [m.id, m.from]));
+    let savedHuman: string | undefined;
+    try { savedHuman = (JSON.parse(readFileSync(metaFile(name, env), "utf8")) as { human?: string }).human; }
+    catch { /* old rooms may also lack metadata */ }
+    return raw.filter((p) => Number.isSafeInteger(p?.id) && typeof p?.text === "string" && typeof p?.at === "string")
+      .slice(-MAX_PINS)
+      .map((p) => ({ id: p.id, text: p.text, at: p.at, author: typeof p.author === "string" && p.author ? p.author : authors.get(p.id) ?? savedHuman ?? "human" }));
+  } catch { return []; }
+}
 
 /** Who a message tags: `@name` anywhere outside code, among the names given. */
 export function tagsIn(text: string, names: string[]): string[] {
@@ -62,11 +209,14 @@ export function tagsIn(text: string, names: string[]): string[] {
 
 export class Hub {
   readonly messages: HubMessage[] = [];
+  readonly pins: HubPin[] = [];
   private readonly members = new Map<string, Member>();
   private readonly waiters = new Set<() => void>();
   private readonly listeners = new Set<(m: HubMessage) => void>();
   private server?: Server;
   private readonly dir: string;
+  private ownerToken?: string;
+  private releaseClaim?: () => void;
   info?: HubInfo;
 
   constructor(
@@ -74,19 +224,10 @@ export class Hub {
     readonly human: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {
-    if (!/^[\w.-]+$/.test(name)) throw new Error(`a room name is letters, digits, . _ - (got "${name}")`);
+    if (!safeName(name)) throw new Error(`a room name is letters, digits, . _ -, except . or .. (got "${name}")`);
     this.dir = join(hubsDir(env), name);
-    const log = join(this.dir, "transcript.jsonl");
-    if (existsSync(log)) {
-      for (const line of readFileSync(log, "utf8").split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          this.messages.push(JSON.parse(line) as HubMessage);
-        } catch {
-          /* a torn last line */
-        }
-      }
-    }
+    this.messages.push(...readHostedTranscript(name, env));
+    this.pins.push(...readHostedPins(name, env));
   }
 
   get lastId(): number {
@@ -103,7 +244,10 @@ export class Hub {
   }
 
   /** A new member, named as asked (a taken name gets a suffix). Joining sees only what is posted from now on, unless `history`. */
-  join(as: string, o: { harness?: string; history?: number } = {}): { token: string; name: string; history: HubMessage[] } {
+  join(as: string, o: { harness?: string; history?: number } = {}): { token: string; name: string; history: HubMessage[]; pins: HubPin[] } {
+    const requested = o.history ?? 10;
+    if (!Number.isSafeInteger(requested) || requested < 0) throw new Error("join history must be a nonnegative integer");
+    const history = Math.min(requested, 50);
     const base = as.trim().replace(/[^\w.-]/g, "") || "guest";
     const taken = new Set([...this.members.values()].map((m) => m.name.toLowerCase()).concat(this.human.toLowerCase()));
     let name = base;
@@ -111,7 +255,7 @@ export class Hub {
     const token = randomBytes(12).toString("hex");
     this.system(`${name} joined${o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
     this.members.set(token, { name, harness: o.harness, cursor: this.lastId, joined: new Date().toISOString() });
-    return { token, name, history: this.messages.slice(-(o.history ?? 10)) };
+    return { token, name, history: history ? this.messages.slice(-history) : [], pins: [...this.pins] };
   }
 
   leave(token: string): void {
@@ -121,14 +265,74 @@ export class Hub {
   }
 
   post(from: string, text: string): HubMessage {
+    this.assertOwned();
+    if (text.trim().length > MAX_POST_CHARS) throw new Error(`a room post is limited to ${MAX_POST_CHARS} characters`);
     const names = [...this.members.values()].map((m) => m.name).concat(this.human);
     const msg: HubMessage = { id: this.lastId + 1, from, text: text.trim(), at: new Date().toISOString(), to: tagsIn(text, names.filter((n) => n !== from)) };
     this.messages.push(msg);
-    mkdirSync(this.dir, { recursive: true });
-    appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n");
+    this.ensurePrivateDir();
+    appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n", { mode: 0o600 });
     for (const f of this.listeners) f(msg);
     for (const w of [...this.waiters]) w();
     return msg;
+  }
+
+  /** Human-owned context notes. Removing a pin does not erase its transcript entry. */
+  pin(text: string): HubPin {
+    if (!text.trim()) throw new Error("nothing to pin");
+    if (text.trim().length > MAX_PIN_CHARS) throw new Error(`pin text is limited to ${MAX_PIN_CHARS} characters`);
+    if (this.pins.length >= MAX_PINS) throw new Error(`a room has at most ${MAX_PINS} active pins; remove one first`);
+    const m = this.post(this.human, text.trim());
+    const pin = { id: m.id, text: m.text, at: m.at, author: this.human };
+    this.pins.push(pin);
+    this.savePins();
+    return pin;
+  }
+
+  unpin(id: number): boolean {
+    this.assertOwned();
+    const at = this.pins.findIndex((p) => p.id === id);
+    if (at < 0) return false;
+    this.pins.splice(at, 1);
+    this.savePins();
+    return true;
+  }
+
+  history(o: { before?: number; after?: number; limit?: number } = {}): HubHistoryPage {
+    if (o.before !== undefined && o.after !== undefined) throw new Error("use before or after, not both");
+    for (const n of [o.before, o.after]) if (n !== undefined && (!Number.isSafeInteger(n) || n < 0)) throw new Error("history cursor must be a nonnegative integer");
+    if (o.limit !== undefined && (!Number.isSafeInteger(o.limit) || o.limit < 1)) throw new Error("history limit must be a positive integer");
+    const limit = Math.min(o.limit ?? 20, 50);
+    const after = o.after;
+    const before = o.before;
+    const picked = after !== undefined
+      ? this.messages.filter((m) => m.id > after)
+      : before !== undefined
+        ? this.messages.filter((m) => m.id < before)
+        : this.messages;
+    const messages = after !== undefined ? picked.slice(0, limit) : picked.slice(-limit);
+    return { messages, hasMore: picked.length > messages.length, lastId: this.lastId };
+  }
+
+  private ensurePrivateDir(): void {
+    mkdirSync(hubsDir(this.env), { recursive: true, mode: 0o700 });
+    chmodSync(hubsDir(this.env), 0o700);
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    chmodSync(this.dir, 0o700);
+    for (const file of [hubLog(this.name, this.env), pinsFile(this.name, this.env), metaFile(this.name, this.env), ownerFile(this.name, this.env), reclaimFile(this.name, this.env)]) {
+      if (existsSync(file)) chmodSync(file, 0o600);
+    }
+  }
+
+  private assertOwned(): void {
+    if (!this.info || !this.ownerToken || readOwner(ownerFile(this.name, this.env))?.token !== this.ownerToken) {
+      throw new Error(`room ${this.name} is not hosted by this process`);
+    }
+  }
+
+  private savePins(): void {
+    this.ensurePrivateDir();
+    writeFileSync(pinsFile(this.name, this.env), JSON.stringify(this.pins, null, 2) + "\n", { mode: 0o600 });
   }
 
   postAs(token: string, text: string): HubMessage {
@@ -197,30 +401,80 @@ export class Hub {
 
   // ---- over HTTP ----
 
+  private acquireOwner(): void {
+    try { this.releaseClaim = acquireProcessClaim(this.dir, "host"); }
+    catch (err) {
+      if ((err as Error).message.includes("already owned")) throw new Error(`room ${this.name} is already hosted`);
+      throw err;
+    }
+    this.ownerToken = randomBytes(16).toString("hex");
+  }
+
+  private releaseOwner(): void {
+    const token = this.ownerToken;
+    if (token && readOwner(ownerFile(this.name, this.env))?.token === token) rmSync(ownerFile(this.name, this.env), { force: true });
+    this.ownerToken = undefined;
+    this.releaseClaim?.();
+    this.releaseClaim = undefined;
+  }
+
   async start(): Promise<HubInfo> {
-    const existing = readHubFile(this.name, this.env);
-    if (existing && alive(existing.pid) && existing.pid !== process.pid) throw new Error(`room ${this.name} is already hosted (pid ${existing.pid})`);
-    const key = randomBytes(16).toString("hex");
-    this.server = createServer((req, res) => void this.handle(req, res, key).catch(() => res.headersSent ? res.end() : send(res, 500, { error: "internal error" })));
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once("error", reject);
-      this.server!.listen(0, "127.0.0.1", () => resolve());
-    });
-    const addr = this.server.address();
-    const port = typeof addr === "object" && addr ? addr.port : 0;
-    this.info = { name: this.name, port, key, pid: process.pid, human: this.human };
-    mkdirSync(hubsDir(this.env), { recursive: true });
-    writeFileSync(hubFile(this.name, this.env), JSON.stringify(this.info), { mode: 0o600 });
-    return this.info;
+    this.ensurePrivateDir();
+    this.acquireOwner();
+    try {
+      const existing = readHubFile(this.name, this.env);
+      // Covers an older host without process claims, and rejects a reused PID
+      // whose descriptor points at a dead or unrelated endpoint.
+      if (existing && await probeHub(existing)) throw new Error(`room ${this.name} is already hosted (pid ${existing.pid})`);
+      const previous = readOwner(ownerFile(this.name, this.env));
+      // A stamped owner without a claim is an orphan. Older hosts briefly
+      // held only owner.json while starting, so give fresh legacy records a
+      // grace period if no descriptor can yet be challenged.
+      if (existsSync(ownerFile(this.name, this.env)) && (!previous || (!previous.stamp && processOwnerStatus(previous) === "unknown"))
+          && Date.now() - statSync(ownerFile(this.name, this.env)).mtimeMs < 5000) {
+        throw new Error(`room ${this.name} is starting; try again`);
+      }
+      const owner: Owner = { pid: process.pid, stamp: processStamp(process.pid), token: this.ownerToken! };
+      const ownerPath = ownerFile(this.name, this.env);
+      const temp = `${ownerPath}.${owner.token}.tmp`;
+      writeFileSync(temp, JSON.stringify(owner), { flag: "wx", mode: 0o600 });
+      renameSync(temp, ownerPath);
+      // The constructor may have run before the previous host finished. State
+      // is authoritative only once this process owns the room.
+      this.messages.splice(0, this.messages.length, ...readHostedTranscript(this.name, this.env));
+      this.pins.splice(0, this.pins.length, ...readHostedPins(this.name, this.env));
+      writeFileSync(metaFile(this.name, this.env), JSON.stringify({ human: this.human }), { mode: 0o600 });
+      const key = randomBytes(16).toString("hex");
+      this.server = createServer((req, res) => void this.handle(req, res, key).catch(() => res.headersSent ? res.end() : send(res, 500, { error: "internal error" })));
+      await new Promise<void>((resolve, reject) => {
+        this.server!.once("error", reject);
+        this.server!.listen(0, "127.0.0.1", () => resolve());
+      });
+      const addr = this.server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      this.info = { name: this.name, port, key, pid: process.pid, human: this.human, stamp: owner.stamp, ownerToken: owner.token };
+      writeFileSync(hubFile(this.name, this.env), JSON.stringify(this.info), { mode: 0o600 });
+      return this.info;
+    } catch (err) {
+      if (this.server?.listening) await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+      this.server = undefined;
+      this.info = undefined;
+      this.releaseOwner();
+      throw err;
+    }
   }
 
   async stop(): Promise<void> {
     for (const w of [...this.waiters]) w();
-    if (readHubFile(this.name, this.env)?.pid === process.pid) rmSync(hubFile(this.name, this.env), { force: true });
-    if (!this.server) return;
-    this.server.closeAllConnections?.();
-    await new Promise<void>((r) => this.server!.close(() => r()));
+    const current = readHubFile(this.name, this.env);
+    if (this.info && current?.key === this.info.key) rmSync(hubFile(this.name, this.env), { force: true });
+    if (this.server?.listening) {
+      this.server.closeAllConnections?.();
+      await new Promise<void>((r) => this.server!.close(() => r()));
+    }
     this.server = undefined;
+    this.info = undefined;
+    this.releaseOwner();
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse, key: string): Promise<void> {
@@ -250,6 +504,10 @@ export class Hub {
           return send(res, 200, { messages: await this.wait(token, Math.min(Math.max(Number(body.timeoutMs) || 0, 0), 600_000)) });
         case "who":
           return send(res, 200, { human: this.human, members: this.who() });
+        case "history":
+          return send(res, 200, this.history({ before: body.before === undefined ? undefined : Number(body.before), after: body.after === undefined ? undefined : Number(body.after), limit: body.limit === undefined ? undefined : Number(body.limit) }));
+        case "pins":
+          return send(res, 200, { pins: this.pins });
         case "leave":
           this.leave(token);
           return send(res, 200, {});
@@ -272,8 +530,12 @@ export function short(text: string, n: number): string {
 }
 
 export function readHubFile(name: string, env: NodeJS.ProcessEnv = process.env): HubInfo | undefined {
+  if (!safeName(name)) return undefined;
   try {
-    return JSON.parse(readFileSync(hubFile(name, env), "utf8")) as HubInfo;
+    const info = JSON.parse(readFileSync(hubFile(name, env), "utf8")) as HubInfo;
+    return info.name === name && Number.isSafeInteger(info.pid) && info.pid > 0
+      && Number.isSafeInteger(info.port) && info.port > 0 && info.port < 65536
+      && typeof info.key === "string" && typeof info.human === "string" ? info : undefined;
   } catch {
     return undefined;
   }

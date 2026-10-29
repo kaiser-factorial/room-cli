@@ -11,7 +11,7 @@
  */
 import { appendFileSync, readFileSync } from "node:fs";
 import { ancestors, callHub, memberships, procInfo, saveMembership, type Membership, type ProcInfo } from "./client.js";
-import type { Peek } from "./hub.js";
+import { probeHub, readHubFile, type Peek } from "./hub.js";
 
 /** post-tool, prompt, stop: Claude's and Grok's events. invocation: Antigravity's PreInvocation, before each model call. */
 export type HookEvent = "post-tool" | "prompt" | "stop" | "invocation";
@@ -45,6 +45,16 @@ export function findMembership(o: HookDeps = {}): Membership | undefined {
 export async function hookOutput(event: HookEvent, input: HookInput, o: HookDeps = {}): Promise<string> {
   const m = findMembership(o);
   if (!m) return "";
+  const current = readHubFile(m.room, o.env);
+  if (current && (current.key !== m.key || current.port !== m.port) && await probeHub(current, 500)) {
+    // Hooks run in separate short-lived processes. Only the MCP server can
+    // rejoin; this note gets the session to call its inbox tool to do so.
+    if (event === "stop" || m.reopenedNotifiedKey === current.key) return "";
+    saveMembership({ ...m, reopenedNotifiedKey: current.key }, o.env);
+    const note = `[room ${m.room}] The room host reopened. Use the room inbox tool to rejoin and read pinned notes and missed shared messages.`;
+    if (event === "invocation") return JSON.stringify({ additionalContext: note, context: note });
+    return JSON.stringify({ hookSpecificOutput: { hookEventName: event === "prompt" ? "UserPromptSubmit" : "PostToolUse", additionalContext: note } });
+  }
   const peek = await (o.peek ?? ((x: Membership) => callHub<Peek>(x, "peek", { token: x.token }, 1500)))(m);
   if (!peek.unread) return "";
   const who = peek.from.join(", ");

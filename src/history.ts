@@ -10,13 +10,15 @@
  * resuming the room unpacks and recreates both.
  */
 import { execFile, execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, closeSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, closeSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { commitTurn, dirtyFiles, MidMergeError } from "./git.js";
 import { configDir } from "./settings.js";
 import type { Entry } from "./transcript.js";
+import { acquireManagedRoomLock, listManagedRooms, managedRoomRunning, managedTranscriptPath, readManagedRoom, type ManagedEpisode } from "./managed-store.js";
+import { assertManagedWorktreePath, assertManagedWorktreeRoot } from "./managed-worktrees.js";
 
 const run = promisify(execFile);
 
@@ -313,4 +315,148 @@ export function humanBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// ---- globally stored managed conversations ----
+
+export interface ManagedRoomSummary extends RoomSummary { id: string; }
+
+/** Catalog records are stable by id even when a conversation moves projects. */
+export function listManagedSummaries(env: NodeJS.ProcessEnv = process.env): ManagedRoomSummary[] {
+  return listManagedRooms(env).map((r) => {
+    const active = r.episodes.find((e) => e.id === r.activeEpisodeId) ?? r.episodes.at(-1);
+    const cwd = active?.cwd ?? "";
+    const statePath = active ? join(active.stateDir, "state.json") : "";
+    const state = statePath && existsSync(statePath)
+      ? JSON.parse(readFileSync(statePath, "utf8")) as { started?: string; seats?: string[]; sessions?: Record<string, string> }
+      : undefined;
+    const plain = managedTranscriptPath(r.id, env);
+    const gz = plain + ".gz";
+    const archived = !existsSync(plain) && existsSync(gz);
+    const file = archived ? gz : plain;
+    const stat = existsSync(file) ? statSync(file) : undefined;
+    const desks = r.episodes.reduce((count, e) => {
+      const d = join(e.worktreeDir, "desks");
+      return count + (existsSync(d) ? readdirSync(d).filter((n) => existsSync(join(d, n, ".git"))).length : 0);
+    }, 0);
+    return { id: r.id, name: r.name, cwd, started: r.started, seats: state?.seats ?? Object.keys(state?.sessions ?? {}), updated: stat?.mtime ?? new Date(r.updated), bytes: stat?.size ?? 0, archived, desks, last: archived ? undefined : lastMessage(plain) };
+  }).sort((a, b) => b.updated.getTime() - a.updated.getTime());
+}
+
+export function readManagedTranscript(id: string, env: NodeJS.ProcessEnv = process.env): Entry[] {
+  const plain = managedTranscriptPath(id, env);
+  const raw = existsSync(plain) ? readFileSync(plain, "utf8") : existsSync(plain + ".gz") ? gunzipSync(readFileSync(plain + ".gz")).toString("utf8") : "";
+  const out: Entry[] = [];
+  for (const line of raw.split("\n")) {
+    try { if (line.trim()) out.push(JSON.parse(line) as Entry); } catch { /* torn line */ }
+  }
+  return out;
+}
+
+/** Archive every recorded workspace's Git worktrees and the shared transcript. */
+export async function archiveManagedRoom(id: string, env: NodeJS.ProcessEnv = process.env, onlyCwd?: string): Promise<{ saved: number; kept: string[] }> {
+  const release = acquireManagedRoomLock(id, env);
+  try {
+    const room = readManagedRoom(id, env);
+    if (!room) throw new Error(`no saved room ${id}`);
+    return archiveManagedContents(room, env, onlyCwd);
+  } finally { release(); }
+}
+
+async function archiveManagedContents(room: NonNullable<ReturnType<typeof readManagedRoom>>, env: NodeJS.ProcessEnv, onlyCwd?: string): Promise<{ saved: number; kept: string[] }> {
+  let saved = 0;
+  const kept: string[] = [];
+  for (const episode of room.episodes.filter((e) => !onlyCwd || e.cwd === onlyCwd)) {
+    const result = await archiveManagedEpisode(room, episode);
+    saved += result.saved;
+    kept.push(...result.kept);
+  }
+  const plain = managedTranscriptPath(room.id, env);
+  const worktreesRemain = room.episodes.some((e) => {
+    const statePath = join(e.stateDir, "state.json");
+    const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { desks?: Record<string, { path: string }> } : undefined;
+    return Object.values(state?.desks ?? {}).some((d) => existsSync(join(d.path, ".git"))) || existsSync(join(e.worktreeDir, "trunk", ".git"));
+  });
+  if (existsSync(plain) && !worktreesRemain && kept.length === 0) {
+    const raw = readFileSync(plain);
+    const packed = gzipSync(raw);
+    writeFileSync(plain + ".gz", packed, { mode: 0o600 });
+    rmSync(plain);
+    saved += raw.length - packed.length;
+  }
+  return { saved, kept };
+}
+
+async function archiveManagedEpisode(room: NonNullable<ReturnType<typeof readManagedRoom>>, episode: ManagedEpisode): Promise<{ saved: number; kept: string[] }> {
+  let saved = 0;
+  const kept: string[] = [];
+  try { assertManagedWorktreeRoot(room, episode); }
+  catch (err) { return { saved, kept: [`${episode.worktreeDir} (${(err as Error).message})`] }; }
+  const statePath = join(episode.stateDir, "state.json");
+  const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { branch?: string; desks?: Record<string, { path: string; branch: string }> } : undefined;
+  const desks = Object.entries(state?.desks ?? {}).map(([seat, desk]) => ({ path: desk.path, seat, branch: desk.branch }));
+  const trunk = join(episode.worktreeDir, "trunk");
+  const trees = [...desks, { path: trunk, seat: undefined as string | undefined, branch: state?.branch }];
+  for (const tree of trees) {
+    if (!existsSync(tree.path)) continue;
+    try { assertManagedWorktreePath(room, episode, tree.path, tree.seat); }
+    catch (err) { kept.push(`${tree.path} (${(err as Error).message})`); continue; }
+    if (!existsSync(join(tree.path, ".git"))) { kept.push(`${tree.path} (not a Git worktree)`); continue; }
+    try {
+      const common = async (cwd: string) => realpathSync(resolve(cwd, (await run("git", ["rev-parse", "--git-common-dir"], { cwd })).stdout.trim()));
+      if (await common(tree.path) !== await common(episode.cwd)) throw new Error("different Git repository");
+      if (tree.branch && (await run("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: tree.path })).stdout.trim() !== tree.branch) throw new Error("different branch");
+    } catch (err) { kept.push(`${tree.path} (${(err as Error).message})`); continue; }
+    if (tree.seat) {
+      try { await commitTurn(tree.path, tree.seat, `${tree.seat}: uncommitted work, kept when the room was archived`); }
+      catch (err) { kept.push(`${tree.path} (could not commit changes: ${(err as Error).message})`); continue; }
+    } else if ((await dirtyFiles(tree.path)).length) { kept.push(`${tree.path} (uncommitted changes)`); continue; }
+    const bytes = du(tree.path);
+    try { await run("git", ["worktree", "remove", tree.path], { cwd: episode.cwd }); saved += bytes; }
+    catch { kept.push(`${tree.path} (could not remove worktree)`); }
+  }
+  if (existsSync(episode.cwd)) await run("git", ["worktree", "prune"], { cwd: episode.cwd }).catch(() => undefined);
+  return { saved, kept };
+}
+
+/** Bulk archive global rooms with an episode in the selected project. */
+export async function pruneManagedRooms(cwd: string, o: { names?: string[]; branches?: boolean; dryRun?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<PruneReport[]> {
+  const here = existsSync(cwd) ? realpathSync(cwd) : resolve(cwd);
+  const records = listManagedRooms(o.env).filter((r) => r.episodes.some((e) => e.cwd === here) && (!o.names?.length || o.names.includes(r.id) || o.names.includes(r.name)));
+  const out: PruneReport[] = [];
+  for (const record of records) {
+    const report: PruneReport = { room: record.id, saved: 0, deleted: [], kept: [] };
+    out.push(report);
+    if (managedRoomRunning(record.id, o.env)) { report.skipped = "open right now"; continue; }
+    const release = o.dryRun ? undefined : acquireManagedRoomLock(record.id, o.env);
+    try {
+    const current = readManagedRoom(record.id, o.env) ?? record;
+    if (!o.dryRun) {
+      const archived = await archiveManagedContents(current, o.env ?? process.env, here);
+      report.saved = archived.saved;
+      report.kept.push(...archived.kept);
+    }
+    if (!o.branches) continue;
+    for (const episode of current.episodes.filter((e) => e.cwd === here)) {
+      if (!existsSync(episode.cwd)) { report.kept.push(`${episode.cwd} (project unavailable)`); continue; }
+      const statePath = join(episode.stateDir, "state.json");
+      if (!existsSync(statePath)) continue;
+      const state = JSON.parse(readFileSync(statePath, "utf8")) as { branch?: string; base?: { branch?: string }; desks?: Record<string, { branch: string }> };
+      const git = (...a: string[]) => run("git", a, { cwd: episode.cwd }).then((r) => r.stdout.trim());
+      const gone = async (branch: string, into: string) => {
+        const ahead = Number(await git("rev-list", "--count", `${into}..${branch}`).catch(() => "-1"));
+        if (ahead !== 0) { report.kept.push(`${branch} (${ahead < 0 ? "not checked" : `${ahead} commits not in ${into}`})`); return; }
+        if (await git("rev-parse", "--abbrev-ref", "HEAD").catch(() => "") === branch) { report.kept.push(`${branch} (checked out)`); return; }
+        if (!o.dryRun) {
+          try { await git("branch", "-D", "--", branch); }
+          catch (err) { report.kept.push(`${branch} (${String(err)})`); return; }
+        }
+        report.deleted.push(branch);
+      };
+      if (state.branch) for (const desk of Object.values(state.desks ?? {})) await gone(desk.branch, state.branch);
+      if (state.branch && state.base?.branch) await gone(state.branch, state.base.branch);
+    }
+    } finally { release?.(); }
+  }
+  return out;
 }

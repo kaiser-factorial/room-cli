@@ -63,9 +63,10 @@ and pnpm does not run it anyway; the room points it at your own `agy`.
   (enter); what an untagged message wakes; the wake cap; TUI or REPL.
   **Start room** uses these choices for this room. **Save as default** also
   makes them your defaults. Back or Esc discards changes you haven't saved.
-- **Past rooms**, from this directory and every other place you have run
-  one: when, who, how big, the last thing said. Read a transcript, resume
-  it, or archive it.
+- **Past rooms** lists managed conversations and MCP-hosted shared rooms from
+  every project. Read either transcript. Resume a managed conversation **here**
+  to work in the current project, or choose its last workspace. Reopen a closed
+  shared room, or attach to one already hosted.
 - **Moderator**: auto, you, off, or an OpenRouter model id, and your
   OpenRouter key.
 - **Skills & MCP**: every skill and MCP server the harnesses here have set
@@ -176,7 +177,7 @@ gzipped, worktrees removed, and each seat's uncommitted work committed to
 its branch first, so nothing is lost. A room that is open right now is
 skipped. `--branches` also deletes branches whose work is already merged
 (a desk into its trunk, a trunk into your branch); anything unmerged is
-kept and listed. `--dry-run` says what it would do. `room resume <name>`
+kept and listed. `--dry-run` says what it would do. `room resume <id>`
 brings a pruned room back. The menu's Past rooms has the same.
 
 ### Desks can build
@@ -198,9 +199,12 @@ source, not the desk's; seats are told.
 
 ### Where rooms are kept, and what they cost
 
-Each room is `.room/<name>/` in the directory it ran in: `state.json`,
-`transcript.jsonl`, and with git, `desks/` (a worktree per seat).
-`~/.config/room/rooms.jsonl` indexes them so the menu can list them all.
+Managed conversations keep their transcript and state under
+`~/.config/room/rooms/<id>/` (or `$ROOM_CONFIG_DIR/rooms/<id>/`). The global ID
+lets you find the same conversation from any project. Each project it has
+worked in has separate agent sessions, permissions, and Git state; its trunk
+and desk worktrees stay in that project's `.room/` directory. MCP-hosted
+shared-room transcripts live under `~/.config/room/hubs/<name>/`.
 
 A transcript is small: text only, a few KB a turn, since tool calls are
 kept as one-line steps and never their output. The desks are what grow,
@@ -249,7 +253,9 @@ terminal UI built with Ink:
 room start claude grok hermes        # open a room; nothing joins by default
 room start claude grok --tui         # the same, in the terminal UI
 room start --room-file rooms/review.toml
-room resume main                     # reopen a saved room with the seats it had
+room resume <id>                     # continue a saved conversation in this project
+room resume <id> --cwd /path/to/repo  # choose a different working project
+room host <name>                     # reopen a shared MCP room's transcript
 room acp claude grok                 # serve the room to an editor over ACP on stdio
 room roster                          # the effective roster and where it came from
 room doctor                          # handshake every seat, print a table
@@ -263,9 +269,11 @@ pnpm exec tsx scripts/smoke.ts claude hermes grok pool --editor grok   # phase 1
 
 ## In the room
 
-`room start` always opens a new room: `main`, or `main-2`, `main-3`, ... when
-that name is taken. `room resume <name>` continues one; a room reopened with
-a different lineup tells its seats who joined and who left.
+`room start` always opens a new conversation: `main`, or `main-2`, `main-3`, ...
+when that display name is taken in this project. Each conversation gets a
+unique ID, printed when you leave the terminal room. `room resume <id>`
+continues it in your current directory; a different lineup is announced to
+the seats. Bare `room` → **Past rooms** also finds it by ID and last project.
 
 Each seat is one ACP session kept alive for the room. On its turn a seat gets
 only what was said since its last turn, labeled `[name]: text`, plus the room
@@ -286,17 +294,17 @@ message wakes every seat; `@a @b` wakes those seats, one after
 another; `@all` wakes everyone; an empty line runs everyone again with
 nothing new. A seat replying `[pass]` is recorded as a pass. In a git
 repo, each seat works in its own desk (below) and its work lands on the
-room's branch, so `git log` and `git blame` say who did what. State lives
-in `.room/<name>/` (transcript.jsonl, state.json, desks/), which the room
-keeps out of git.
+room's branch, so `git log` and `git blame` say who did what. Conversation
+state and transcript live in the global Room config; the project's `.room/`
+holds only its ignored worktrees.
 
 ### Desks
 
 In a git repo the room never switches your checkout. It keeps a **trunk**,
-`room/<name>`, in its own worktree at `.room/<name>/trunk`, cut from the
-branch you were on (your **base**), and gives every seat a **desk**: a git
-worktree at `.room/<name>/desks/<seat>` on its own branch,
-`desk/<name>/<seat>`.
+`room/<id>/<episode>`, in its own worktree under `.room/<id>/<episode>/`, cut
+from the branch you were on (your **base**), and gives every seat a **desk**
+worktree there. Moving the conversation to another project creates separate
+branches and worktrees there; it does not move code from the old project.
 
 - **Your branch flows in.** Whenever you commit on your base, the room
   brings it into the trunk before the next turn (a fast-forward or a clean
@@ -304,7 +312,7 @@ worktree at `.room/<name>/desks/<seat>` on its own branch,
   you with the command to run; nothing is forced.
 - **Landed work flows out when you say.** After a landing the room says how
   far the trunk is ahead of your branch; `/sync` fast-forwards your branch
-  to it. If you have both moved, it tells you to `git merge room/<name>`.
+  to it. If you have both moved, it names the episode's trunk branch to merge.
 - **Uncommitted work of yours is never taken.** The room names the files
   and reminds you seats only see what you commit.
 - **Resuming** a room brings your branch in the same way, so a room left
@@ -318,7 +326,7 @@ worktree at `.room/<name>/desks/<seat>` on its own branch,
   for it), not yours.
 - Nothing changes a desk but its seat. When the trunk has new work, the
   seat is told at the top of its next turn (who landed what, and
-  `git merge room/<name>` to take it) and merges when it is ready. Work it
+  the trunk branch to merge) and merges when it is ready. Work it
   leaves uncommitted stays that way between turns; landing (`[land]` or
   `/land`) commits what is left, as the seat, before merging.
 - Nothing reaches the trunk until the seat says so: a reply ending `[land]`
@@ -542,9 +550,8 @@ in the roster are appended to the recipe's.
 `room acp <seats...>` is an ACP agent on stdio, so an editor that speaks ACP
 hosts the room: Zed, or VS Code with an ACP client extension. The editor is
 the client and the room is its agent; the seats are the room's agents in
-turn. Each editor thread is its own room, named `acp-<time>-<id>`, with
-state in `.room/<that name>/` and, in a repo, its own `room/<that name>`
-branch. What changes from the REPL:
+turn. Each editor thread is its own room, named `acp-<time>-<id>`, with global
+conversation state and project-specific Git worktrees. What changes from the REPL:
 
 - Seats answer inside one agent message, a paragraph each, as `**seat>**`.
   Room status lines are paragraphs starting `[room]`.
@@ -576,7 +583,7 @@ over stdio; first tried in Zed on 2026-09-25). Use an absolute path, from
 ```
 
 Open a scratch repo, not this one: every thread checks out its own
-`room/<name>` branch in the project. `dev: open acp logs` in Zed's command
+`room/<id>/<episode>` branch in the project. `dev: open acp logs` in Zed's command
 palette shows the traffic.
 
 The roster is looked up from the directory the editor starts the agent in;
@@ -584,12 +591,20 @@ pass `--roster <file>` before `acp` to pin it.
 
 ### Resuming
 
-`room resume <name>` reopens `.room/<name>/` with the seats it last had
-(or the ones you name), and refuses when there is no saved room. Each seat
-reattaches to its session: `session/resume` when the harness advertises
-it, else `session/load` with the replay drained, and a CLI seat keeps its
-id. A seat that cannot reattach gets a fresh session and catches up from
-the whole transcript.
+`room resume <id>` continues a managed conversation in the current directory
+(or `--cwd`). If the project was used before, its seats reattach to saved
+sessions where supported. A new project gets fresh sessions, Git state, and
+permission rules. Fresh seats receive human-pinned notes and recent messages,
+with entry IDs for retrieving older history; the full transcript remains
+available. Earlier code and unposted private harness context do not move
+across projects. The terminal prints the resume command after a saved room
+closes. Older project-local rooms migrate when closed, retaining their Git
+worktrees in the original project.
+
+Use `/pin add <text>` for a short human-owned note that future seats should
+see in the handoff; `/pin list` shows the notes and `/pin remove <id>` removes
+one from future handoffs. The original transcript entry stays readable. The
+room's `show` tool retrieves older transcript entries by ID or bounded pages.
 
 ### Room file
 
@@ -630,7 +645,16 @@ room host harness     # in a terminal of yours: the room; type to post, @name to
 ```
 
 Then tell each session "join the room harness". Its `room` MCP server gives it
-`rooms`, `join`, `post`, `inbox`, `wait`, `who`, `leave`.
+`rooms`, `join`, `post`, `inbox`, `wait`, `who`, `history`, `leave`. The shared
+transcript remains in the global Room config after the host closes. Reopen it
+with `room host harness` or bare `room` → **Past rooms**; agents can join from
+any project. `/pin add <text>`, `/pin list`, and `/pin remove <id>` manage
+human notes shown to new participants alongside recent messages. `history`
+retrieves older messages by entry ID. A host restart preserves the transcript
+but not agents' private harness sessions. A participant whose MCP process is
+still running rejoins on its next room tool call, receives pinned notes and a
+page of missed shared messages, and can page through older entries. If that
+history fetch fails, the next call retries without marking the messages read.
 
 Nobody is interrupted. A session that posts a question goes back to its work.
 When something new arrives, a Claude Code hook adds one quiet line beside its

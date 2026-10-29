@@ -6,7 +6,17 @@
 import { createInterface } from "node:readline";
 import { HARNESS_COLOURS } from "../ui/colours.js";
 import { MarkdownLines } from "../ui/markdown.js";
-import { Hub, type HubMessage } from "./hub.js";
+import { sanitizeForTerminal } from "../ui/repl.js";
+import { callHub } from "./client.js";
+import { probeHub, Hub, readHubFile, type HubHistoryPage, type HubMessage, type HubPin } from "./hub.js";
+
+function pinLine(p: HubPin): string { return `#${p.id} [${sanitizeForTerminal(p.author)}]: ${sanitizeForTerminal(p.text)}`; }
+function messageLine(m: HubMessage): string { return `#${m.id} [${sanitizeForTerminal(m.from)}]: ${sanitizeForTerminal(m.text)}`; }
+
+function pinCommand(line: string): { action: "add" | "list" | "remove"; value?: string } | undefined {
+  const m = /^\/pin\s+(add|list|remove)(?:\s+([\s\S]+))?$/.exec(line);
+  return m ? { action: m[1] as "add" | "list" | "remove", value: m[2]?.trim() } : undefined;
+}
 
 export async function runHost(name: string, human: string, o: { colour?: boolean; history?: number } = {}): Promise<void> {
   const hub = new Hub(name, human);
@@ -21,18 +31,22 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
   const show = (m: HubMessage) => {
     if (m.from === human) return;
     const md = new MarkdownLines({ enabled: !!colour });
-    const body = m.text.split("\n").map((l) => md.line(l));
-    const head = m.from === "room" ? paint("room", `· ${m.text}`) : `${paint(m.from, `${m.from}>`)} ${body[0]}`;
+    const safeFrom = sanitizeForTerminal(m.from);
+    const safeText = sanitizeForTerminal(m.text);
+    const body = safeText.split("\n").map((l) => md.line(l));
+    const head = m.from === "room" ? paint("room", `· ${safeText}`) : `${paint(m.from, `${safeFrom}>`)} ${body[0]}`;
     // On a terminal, clear the half-typed prompt line first; piped output gets plain lines.
     process.stdout.write(`${process.stdout.isTTY ? "\r\u001b[K" : ""}${head}\n${m.from === "room" ? "" : body.slice(1).map((l) => `  ${l}\n`).join("")}`);
     if (process.stdout.isTTY) rl.prompt(true);
   };
-  const earlier = hub.messages.slice(-(o.history ?? 10));
+  const requestedHistory = o.history ?? 10;
+  const count = Number.isSafeInteger(requestedHistory) && requestedHistory >= 0 ? Math.min(requestedHistory, 50) : 10;
+  const earlier = count ? hub.messages.slice(-count) : [];
   console.log(`room ${name} is hosted (127.0.0.1:${info.port}). Ask a session to join it: "join the room ${name}".`);
-  console.log("Tag with @name; /who to see members; /quit to close.");
+  console.log("Tag with @name; /who to see members; /pin add|list|remove for shared notes; /quit to close.");
   if (earlier.length) {
     console.log(paint("room", `· the last ${earlier.length} messages:`));
-    for (const m of earlier) (m.from === human ? console.log(`${paint(human, `${human}>`)} ${m.text}`) : show(m));
+    for (const m of earlier) (m.from === human ? console.log(`${paint(human, `${sanitizeForTerminal(human)}>`)} ${sanitizeForTerminal(m.text)}`) : show(m));
   }
   hub.onMessage(show);
   if (process.stdout.isTTY) rl.prompt();
@@ -42,8 +56,22 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
       if (t === "/quit" || t === "/exit") return rl.close();
       if (t === "/who") {
         const w = hub.who();
-        console.log(w.length ? w.map((m) => `- ${m.name}${m.harness ? ` (${m.harness})` : ""}: ${m.unread} unread`).join("\n") : "nobody has joined yet");
-      } else if (t) hub.post(human, t);
+        console.log(w.length ? w.map((m) => `- ${sanitizeForTerminal(m.name)}${m.harness ? ` (${sanitizeForTerminal(m.harness)})` : ""}: ${m.unread} unread`).join("\n") : "nobody has joined yet");
+      } else if (t.startsWith("/pin")) {
+        const pin = pinCommand(t);
+        if (!pin) console.log("Use /pin add <text>, /pin list, or /pin remove <id>.");
+        else if (pin.action === "list") console.log(hub.pins.length ? hub.pins.map(pinLine).join("\n") : "No pinned notes.");
+        else if (pin.action === "add") {
+          try { console.log(`Pinned ${pinLine(hub.pin(pin.value ?? ""))}`); }
+          catch (err) { console.log((err as Error).message); }
+        } else {
+          const id = Number(pin.value);
+          console.log(Number.isSafeInteger(id) && hub.unpin(id) ? `Unpinned #${id}.` : `No pinned note #${sanitizeForTerminal(pin.value ?? "")}.`);
+        }
+      } else if (t) {
+        try { hub.post(human, t); }
+        catch (err) { console.log(sanitizeForTerminal((err as Error).message)); }
+      }
       if (process.stdout.isTTY) rl.prompt();
     });
     rl.on("close", resolve);
@@ -51,4 +79,67 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
   });
   hub.post("room", `${human} closed the room.`);
   await hub.stop();
+  console.log(`Reopen shared room with: room host ${name}`);
+}
+
+/** A second human terminal can read and post to a currently hosted room. */
+export async function runAttachedHost(name: string, human: string, o: { history?: number } = {}): Promise<void> {
+  const info = readHubFile(name);
+  if (!info || !await probeHub(info)) throw new Error(`room ${name} is not hosted; open it with room host ${name}`);
+  // The live descriptor key is also available to MCP clients. Never use it to
+  // impersonate the host's human or change human-owned pins.
+  const joined = await callHub<{ token: string; name: string }>(info, "join", { as: `${human}-terminal`, harness: "terminal" });
+  let first: HubHistoryPage;
+  try { first = await callHub<HubHistoryPage>(info, "history", { limit: o.history ?? 10 }); }
+  catch (err) {
+    await callHub(info, "leave", { token: joined.token }, 2000).catch(() => undefined);
+    throw err;
+  }
+  let seen = first.lastId;
+  console.log(`Attached to shared room ${name} as ${sanitizeForTerminal(joined.name)}. The host human is ${sanitizeForTerminal(info.human)}. Tag with @name; /who, /pin list, /quit to leave this view.`);
+  if (first.messages.length) console.log(first.messages.map(messageLine).join("\n\n"));
+  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
+  let polling = false;
+  const poll = async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      const r = await callHub<HubHistoryPage>(info, "history", { after: seen, limit: 50 }, 1500);
+      if (r.messages.length) {
+        seen = r.messages.at(-1)!.id;
+        for (const m of r.messages) console.log(messageLine(m));
+        if (process.stdout.isTTY) rl.prompt(true);
+      }
+    } catch {
+      console.log(`Room ${name} is no longer hosted.`);
+      rl.close();
+    } finally { polling = false; }
+  };
+  const timer = setInterval(() => void poll(), 1000);
+  if (process.stdout.isTTY) rl.prompt();
+  await new Promise<void>((resolve) => {
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (t === "/quit" || t === "/exit") return rl.close();
+      const run = async () => {
+        if (t === "/who") {
+          const w = await callHub<{ human: string; members: Array<{ name: string; unread: number }> }>(info, "who");
+          console.log([`- ${sanitizeForTerminal(w.human)} (human)`, ...w.members.map((m) => `- ${sanitizeForTerminal(m.name)}: ${m.unread} unread`)].join("\n"));
+        } else if (t.startsWith("/pin")) {
+          const p = pinCommand(t);
+          if (p?.action === "list") {
+            const r = await callHub<{ pins: HubPin[] }>(info, "pins");
+            console.log(r.pins.length ? r.pins.map(pinLine).join("\n") : "No pinned notes.");
+          } else console.log("Only the original host terminal can add or remove pinned notes. Use /pin list here.");
+        } else if (t) await callHub(info, "post", { token: joined.token, text: t });
+      };
+      void run().catch((err) => console.log(sanitizeForTerminal((err as Error).message))).finally(() => { if (process.stdout.isTTY) rl.prompt(); });
+    });
+    rl.once("close", resolve);
+    process.once("SIGTERM", () => rl.close());
+  });
+  clearInterval(timer);
+  await callHub(info, "leave", { token: joined.token }, 2000).catch(() => undefined);
+  const stillLive = readHubFile(name);
+  console.log(stillLive && await probeHub(stillLive) ? `Open this live room with: room → Past rooms → ${name}` : `Reopen shared room with: room host ${name}`);
 }
