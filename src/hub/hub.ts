@@ -10,10 +10,10 @@
  * where it left off.
  */
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { acquireProcessClaim, activeProcessClaim, processOwnerStatus, processStamp } from "../process-lock.js";
+import { acquireProcessClaim, activeProcessClaim, processOwnerStatus, processStamp, type ProcessClaimRelease } from "../process-lock.js";
 import { configDir } from "../settings.js";
 
 export interface HubMessage {
@@ -90,13 +90,26 @@ const MAX_PINS = 20;
 const MAX_PIN_CHARS = 500;
 const MAX_POST_CHARS = 4000;
 
-interface Owner { pid: number; stamp?: string; token: string }
+interface Owner { pid: number; stamp?: string; token: string; lockKind?: "sqlite" }
 
 function readOwner(path: string): Owner | undefined {
   try {
     const o = JSON.parse(readFileSync(path, "utf8")) as Owner;
     return Number.isSafeInteger(o.pid) && typeof o.token === "string" ? o : undefined;
   } catch { return undefined; }
+}
+
+/** Older hosts use the same hardlink publication for owner and reclaim files. */
+function createExclusive(path: string, owner: Owner): boolean {
+  const temporary = `${path}.${owner.token}.tmp`;
+  writeFileSync(temporary, JSON.stringify(owner), { flag: "wx", mode: 0o600 });
+  try {
+    try { linkSync(temporary, path); return true; }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw err;
+    }
+  } finally { rmSync(temporary, { force: true }); }
 }
 
 /** A saved PID alone is not evidence that the same room process still owns it. */
@@ -216,7 +229,7 @@ export class Hub {
   private server?: Server;
   private readonly dir: string;
   private ownerToken?: string;
-  private releaseClaim?: () => void;
+  private releaseClaim?: ProcessClaimRelease;
   info?: HubInfo;
 
   constructor(
@@ -404,7 +417,7 @@ export class Hub {
   private acquireOwner(): void {
     try { this.releaseClaim = acquireProcessClaim(this.dir, "host"); }
     catch (err) {
-      if ((err as Error).message.includes("already owned")) throw new Error(`room ${this.name} is already hosted`);
+      if (/already owned|database is locked/.test((err as Error).message)) throw new Error(`room ${this.name} is already hosted`);
       throw err;
     }
     this.ownerToken = randomBytes(16).toString("hex");
@@ -418,6 +431,44 @@ export class Hub {
     this.releaseClaim = undefined;
   }
 
+  /** Participate in the older host's ownership protocol during an upgrade. */
+  private publishOwner(owner: Owner): void {
+    const path = ownerFile(this.name, this.env);
+    const reclaim = reclaimFile(this.name, this.env);
+    if (existsSync(reclaim)) {
+      const held = readOwner(reclaim);
+      const closedSQLiteOwner = held?.lockKind === "sqlite" && this.releaseClaim?.kind === "sqlite";
+      if (!held || (!closedSQLiteOwner && processOwnerStatus(held) !== "dead")) {
+        throw new Error(`room ${this.name} has an active or unverifiable legacy reclaim guard at ${reclaim}`);
+      }
+      if (readOwner(reclaim)?.token === held.token) rmSync(reclaim, { force: true });
+    }
+
+    const guard: Owner = { pid: process.pid, stamp: processStamp(process.pid), token: randomBytes(16).toString("hex"), lockKind: this.releaseClaim?.kind === "sqlite" ? "sqlite" : undefined };
+    let guarded = false;
+    try {
+      if (existsSync(path)) {
+        if (!createExclusive(reclaim, guard)) throw new Error(`room ${this.name} is being reopened; try again`);
+        guarded = true;
+        const previous = readOwner(path);
+        if (existsSync(path) && !previous) throw new Error(`room ${this.name} has an unreadable owner record at ${path}`);
+        const closedSQLiteOwner = previous?.lockKind === "sqlite" && this.releaseClaim?.kind === "sqlite";
+        if (previous && !previous.stamp && !closedSQLiteOwner && processOwnerStatus(previous) !== "dead") {
+          throw new Error(`room ${this.name} has an active or unverifiable legacy owner (pid ${previous.pid})`);
+        }
+        if (previous && readOwner(path)?.token === previous.token) rmSync(path, { force: true });
+      }
+      if (!createExclusive(path, owner)) throw new Error(`room ${this.name} is already hosted`);
+      // An older process may have acquired its guard before we published.
+      // Do not start serving until its guard is gone and our owner still wins.
+      if ((existsSync(reclaim) && (!guarded || readOwner(reclaim)?.token !== guard.token)) || readOwner(path)?.token !== owner.token) {
+        throw new Error(`room ${this.name} ownership changed during startup; try again`);
+      }
+    } finally {
+      if (guarded && readOwner(reclaim)?.token === guard.token) rmSync(reclaim, { force: true });
+    }
+  }
+
   async start(): Promise<HubInfo> {
     this.ensurePrivateDir();
     this.acquireOwner();
@@ -426,19 +477,8 @@ export class Hub {
       // Covers an older host without process claims, and rejects a reused PID
       // whose descriptor points at a dead or unrelated endpoint.
       if (existing && await probeHub(existing)) throw new Error(`room ${this.name} is already hosted (pid ${existing.pid})`);
-      const previous = readOwner(ownerFile(this.name, this.env));
-      // A stamped owner without a claim is an orphan. Older hosts briefly
-      // held only owner.json while starting, so give fresh legacy records a
-      // grace period if no descriptor can yet be challenged.
-      if (existsSync(ownerFile(this.name, this.env)) && (!previous || (!previous.stamp && processOwnerStatus(previous) === "unknown"))
-          && Date.now() - statSync(ownerFile(this.name, this.env)).mtimeMs < 5000) {
-        throw new Error(`room ${this.name} is starting; try again`);
-      }
-      const owner: Owner = { pid: process.pid, stamp: processStamp(process.pid), token: this.ownerToken! };
-      const ownerPath = ownerFile(this.name, this.env);
-      const temp = `${ownerPath}.${owner.token}.tmp`;
-      writeFileSync(temp, JSON.stringify(owner), { flag: "wx", mode: 0o600 });
-      renameSync(temp, ownerPath);
+      const owner: Owner = { pid: process.pid, stamp: processStamp(process.pid), token: this.ownerToken!, lockKind: this.releaseClaim?.kind === "sqlite" ? "sqlite" : undefined };
+      this.publishOwner(owner);
       // The constructor may have run before the previous host finished. State
       // is authoritative only once this process owns the room.
       this.messages.splice(0, this.messages.length, ...readHostedTranscript(this.name, this.env));

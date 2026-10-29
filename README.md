@@ -206,6 +206,14 @@ worked in has separate agent sessions, permissions, and Git state; its trunk
 and desk worktrees stay in that project's `.room/` directory. MCP-hosted
 shared-room transcripts live under `~/.config/room/hubs/<name>/`.
 
+New Room processes use an operating-system-backed lock when Node provides
+`node:sqlite` (Node 22.13 and later). A crash releases that lock, even if the
+saved PID is later reused. If Room reports an **unverifiable legacy reclaim
+guard** from an older build, first verify that no older Room process is still
+opening that room; then remove the specific guard file named in the error and
+retry. The older ownerless guard cannot be distinguished safely from a paused
+process by its age alone.
+
 A transcript is small: text only, a few KB a turn, since tool calls are
 kept as one-line steps and never their output. The desks are what grow,
 each a checkout of the repo. **Archive** (in Past rooms) gzips the

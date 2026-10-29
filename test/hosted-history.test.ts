@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -229,6 +230,45 @@ describe("saved hosted history", () => {
     const owner = join(e.ROOM_CONFIG_DIR!, "hubs", "orphan", "owner.json");
     writeFileSync(owner, JSON.stringify({ pid: process.pid, stamp: processStamp(process.pid), token: "orphaned" }));
     const reopened = new Hub("orphan", "Dana", e);
+    await reopened.start();
+    try { expect(reopened.info?.human).toBe("Dana"); }
+    finally { await reopened.stop(); }
+  });
+
+  it("holds ambiguous legacy owners and reclaim guards for inspection", async () => {
+    const e = env();
+    const original = new Hub("legacyguard", "Corina", e);
+    await original.start();
+    await original.stop();
+    const root = join(e.ROOM_CONFIG_DIR!, "hubs", "legacyguard");
+    const owner = join(root, "owner.json");
+    const guard = join(root, "owner.reclaim.json");
+    const oldOwner = { pid: process.pid, token: "old-unversioned" };
+    writeFileSync(owner, JSON.stringify(oldOwner));
+    await expect(new Hub("legacyguard", "Dana", e).start()).rejects.toThrow("unverifiable legacy owner");
+    expect(JSON.parse(readFileSync(owner, "utf8"))).toEqual(oldOwner);
+    rmSync(owner);
+    const oldGuard = { pid: process.pid, token: "old-reclaim" };
+    writeFileSync(guard, JSON.stringify(oldGuard));
+    await expect(new Hub("legacyguard", "Dana", e).start()).rejects.toThrow("unverifiable legacy reclaim guard");
+    expect(JSON.parse(readFileSync(guard, "utf8"))).toEqual(oldGuard);
+    rmSync(guard);
+    const reopened = new Hub("legacyguard", "Dana", e);
+    await reopened.start();
+    await reopened.stop();
+  });
+
+  it("reclaims SQLite-owned hosted records despite an unverifiable reused PID", async () => {
+    try { createRequire(import.meta.url)("node:sqlite"); }
+    catch { return; } // Earlier Node 22 versions retain conservative candidate claims.
+    const e = env();
+    const original = new Hub("sqliteowner", "Corina", e);
+    await original.start();
+    await original.stop();
+    const root = join(e.ROOM_CONFIG_DIR!, "hubs", "sqliteowner");
+    writeFileSync(join(root, "owner.json"), JSON.stringify({ pid: process.pid, token: "orphan", lockKind: "sqlite" }));
+    writeFileSync(join(root, "owner.reclaim.json"), JSON.stringify({ pid: process.pid, token: "orphan-guard", lockKind: "sqlite" }));
+    const reopened = new Hub("sqliteowner", "Dana", e);
     await reopened.start();
     try { expect(reopened.info?.human).toBe("Dana"); }
     finally { await reopened.stop(); }

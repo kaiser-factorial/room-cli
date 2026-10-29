@@ -2,12 +2,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync,
+  chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync,
   readdirSync, renameSync, unlinkSync, writeFileSync, lstatSync,
 } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { configDir } from "./settings.js";
-import { acquireProcessClaim, activeProcessClaim, processOwnerStatus, processStamp } from "./process-lock.js";
+import { acquireProcessClaim, activeProcessClaim, processOwnerStatus, processStamp, sqliteClaimIdle } from "./process-lock.js";
 
 export interface ManagedEpisode {
   id: string;
@@ -127,29 +127,103 @@ export function createManagedRoom(cwd: string, name: string, env: NodeJS.Process
 export function acquireManagedRoomLock(id: string, env: NodeJS.ProcessEnv = process.env): () => void {
   const dir = managedRoomDir(id, env);
   const oldLock = join(dir, "lock");
-  let release: () => void;
+  const guard = join(dir, "lock.reclaim");
+  let release: ReturnType<typeof acquireProcessClaim>;
   try { release = acquireProcessClaim(dir, "lock"); }
   catch (err) { throw new Error(`room ${id} is already open or its lock needs inspection: ${(err as Error).message}`); }
+  const mine = { pid: process.pid, stamp: processStamp(process.pid), nonce: randomBytes(16).toString("hex"), lockKind: release.kind };
+  let ownsGuard = false;
+  let ownsLegacy = false;
+  const clearGuard = () => {
+    if (!ownsGuard) return;
+    try {
+      const held = JSON.parse(readFileSync(guard, "utf8")) as typeof mine;
+      if (held.nonce === mine.nonce) unlinkSync(guard);
+    } catch { /* already gone */ }
+    ownsGuard = false;
+  };
   try {
-    if (existsSync(oldLock)) {
-      let held: { pid?: number; stamp?: string } | undefined;
-      try { held = JSON.parse(readFileSync(oldLock, "utf8")) as { pid?: number; stamp?: string }; }
-      catch { throw new Error(`room ${id} has an unreadable legacy lock at ${oldLock}`); }
-      if (processOwnerStatus(held) !== "dead") throw new Error(`room ${id} is already open in process ${held.pid ?? "unknown"}`);
+    // The old Room binary uses this exact guard while replacing `lock`.
+    // New guards carry an owner and SQLite marker, so their crash can be
+    // recovered. An ownerless old guard remains ambiguous and fails closed.
+    let priorGuard: { pid?: number; stamp?: string; nonce?: string; lockKind?: string } | undefined;
+    try {
+      const stat = lstatSync(guard);
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`room ${id} has an unsafe legacy reclaim guard at ${guard}`);
+      try { priorGuard = JSON.parse(readFileSync(guard, "utf8")) as typeof priorGuard; }
+      catch { /* ownerless legacy guard */ }
+      if (!(mine.lockKind === "sqlite" && priorGuard?.lockKind === "sqlite") && processOwnerStatus(priorGuard) !== "dead") {
+        throw new Error(`room ${id} has a legacy reclaim guard at ${guard}; verify no older Room process is running before removing it`);
+      }
+      unlinkSync(guard);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
-    // A stale legacy lock.reclaim cannot be attributed to a process. New
-    // claimants ignore it; all new claims use process-owned candidate files.
-    return release;
-  } catch (err) { release(); throw err; }
+    const tempGuard = `${guard}.${mine.nonce}.tmp`;
+    writeFileSync(tempGuard, JSON.stringify(mine), { flag: "wx", mode: 0o600 });
+    try { linkSync(tempGuard, guard); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`room ${id} has a legacy reclaim guard at ${guard}; try again`);
+      throw err;
+    } finally { unlinkSync(tempGuard); }
+    ownsGuard = true;
+    if (existsSync(oldLock)) {
+      if (!lstatSync(oldLock).isFile()) throw new Error(`room ${id} has an unsafe legacy lock at ${oldLock}`);
+      let held: { pid?: number; stamp?: string; lockKind?: string } | undefined;
+      try { held = JSON.parse(readFileSync(oldLock, "utf8")) as { pid?: number; stamp?: string; lockKind?: string }; }
+      catch { throw new Error(`room ${id} has an unreadable legacy lock at ${oldLock}`); }
+      // A new SQLite lease proves an earlier SQLite owner released its OS
+      // lock even if that owner's PID has since been reused.
+      if (!(mine.lockKind === "sqlite" && held.lockKind === "sqlite") && processOwnerStatus(held) !== "dead") {
+        throw new Error(`room ${id} is already open in process ${held.pid ?? "unknown"}`);
+      }
+      unlinkSync(oldLock);
+    }
+    const fd = openSync(oldLock, "wx", 0o600);
+    try { writeFileSync(fd, JSON.stringify(mine)); }
+    catch (err) { unlinkSync(oldLock); throw err; }
+    finally { closeSync(fd); }
+    ownsLegacy = true;
+    return () => {
+      try {
+        const held = JSON.parse(readFileSync(oldLock, "utf8")) as typeof mine;
+        if (held.nonce === mine.nonce) unlinkSync(oldLock);
+      } catch { /* already gone */ }
+      release();
+    };
+  } catch (err) {
+    if (ownsLegacy) {
+      try {
+        const held = JSON.parse(readFileSync(oldLock, "utf8")) as typeof mine;
+        if (held.nonce === mine.nonce) unlinkSync(oldLock);
+      } catch { /* already gone */ }
+    }
+    // Keep the SQLite lease until our guard is gone. Releasing it first lets
+    // another claimant mistake this still-live guard for a crashed one.
+    clearGuard();
+    release();
+    throw err;
+  } finally {
+    clearGuard();
+  }
 }
 
 export function managedRoomRunning(id: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const dir = managedRoomDir(id, env);
   if (activeProcessClaim(dir, "lock")) return true;
+  const sqliteIdle = sqliteClaimIdle(dir, "lock");
+  const guard = join(dir, "lock.reclaim");
+  try {
+    const stat = lstatSync(guard);
+    if (!stat.isFile() || stat.isSymbolicLink()) return true;
+    const held = JSON.parse(readFileSync(guard, "utf8")) as { pid?: number; stamp?: string; lockKind?: string };
+    if (!(held.lockKind === "sqlite" && sqliteIdle === true) && processOwnerStatus(held) !== "dead") return true;
+  } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") return true; }
   const path = join(dir, "lock");
   if (!existsSync(path)) return false;
   try {
-    const held = JSON.parse(readFileSync(path, "utf8")) as { pid?: number; stamp?: string };
+    const held = JSON.parse(readFileSync(path, "utf8")) as { pid?: number; stamp?: string; lockKind?: string };
+    if (held.lockKind === "sqlite" && sqliteIdle === true) return false;
     return processOwnerStatus(held) !== "dead";
   } catch { return true; }
 }
