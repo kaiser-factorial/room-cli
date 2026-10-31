@@ -18,7 +18,7 @@
 import { realpathSync } from "node:fs";
 import type { McpServerEntry, Skill } from "../discover.js";
 import * as acp from "@agentclientprotocol/sdk";
-import { COMMAND_HELP, runCommand } from "../commands.js";
+import { COMMAND_HELP, runCommand, splitLeadingCommand } from "../commands.js";
 import { createManagedRoom, resolveManagedRoom } from "../managed-store.js";
 import type { HumanChoice } from "../permissions.js";
 import { Room, type RoomMode, type RoomUI } from "../room.js";
@@ -254,17 +254,20 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
     });
 
   async function handlePrompt(room: Room, ui: AcpServerUI, text: string): Promise<acp.StopReason> {
+    const { command, message } = splitLeadingCommand(text);
     if (text === "" || text === "/next") return (await room.continueRound()).cancelled ? "cancelled" : "end_turn";
-    if (text === "/help") {
+    if (command === "/help") {
       ui.block(HELP, true);
+      if (message) return (await room.say(message)).cancelled ? "cancelled" : "end_turn";
       return "end_turn";
     }
     if (text.startsWith("/")) {
       const before = room.mode;
       const lines: string[] = [];
-      await runCommand(room, text, (l) => lines.push(l));
+      await runCommand(room, command, (l) => lines.push(l));
       ui.block(lines.join("\n"), true);
       if (room.mode !== before) ui.send({ sessionUpdate: "current_mode_update", currentModeId: room.mode });
+      if (message) return (await room.say(message)).cancelled ? "cancelled" : "end_turn";
       return "end_turn";
     }
     return (await room.say(text)).cancelled ? "cancelled" : "end_turn";
@@ -478,11 +481,17 @@ export class AcpServerUI implements RoomUI {
       this.text(`**${e.from}>** ${e.text}`);
     } else if (e.kind === "pass") {
       this.paragraph();
-      this.text(`[room] ${e.from} passed`);
+      this.text(`[room] ${e.from}: PASS`);
     } else {
       this.paragraph();
       this.text(`[room] ${e.text}`);
     }
+    this.speaker = undefined;
+  }
+
+  pass(seat: string): void {
+    this.paragraph();
+    this.text(`[room] ${sanitizeForTerminal(seat)}: PASS`);
     this.speaker = undefined;
   }
 

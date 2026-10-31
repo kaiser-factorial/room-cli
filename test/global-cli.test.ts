@@ -51,6 +51,24 @@ it("prints one managed resume hint after close and works from another project", 
   expect(readFileSync(join(config, "rooms", id, "transcript.jsonl"), "utf8")).toContain(`Working project changed from ${realpathSync(a)} to ${realpathSync(b)}`);
 }, 70_000);
 
+it("applies a no-argument slash command before sending its trailing message in the REPL", () => {
+  const config = tmp("slash-config");
+  const cwd = tmp("slash-project");
+  const state = tmp("slash-seat");
+  const roster = join(tmp("slash-roster"), "roster.toml");
+  writeFileSync(roster, `[[seats]]\nname = "claude"\nadapter = "cli"\ncommand = ${JSON.stringify(FAKE_CLAUDE)}\ncli = "claude"\n[seats.env]\nFAKE_CLI_STATE = ${JSON.stringify(state)}\n`);
+  const env = { ...process.env, ROOM_CONFIG_DIR: config, OPENROUTER_API_KEY: "" };
+  const output = execFileSync(TSX, [BIN, "--roster", roster, "start", "claude", "--no-git", "--cwd", cwd], {
+    cwd, env, input: "/parallel Hello after the switch\n/q\n", encoding: "utf8", timeout: 30_000,
+  });
+  expect(output).toContain("room mode: parallel");
+  const id = output.match(/Resume with: room resume (room-[a-f0-9]+)/)?.[1];
+  expect(id).toBeDefined();
+  const entries = readFileSync(join(config, "rooms", id!, "transcript.jsonl"), "utf8")
+    .trim().split("\n").map((line) => JSON.parse(line) as { from: string; kind: string; text: string });
+  expect(entries).toContainEqual(expect.objectContaining({ from: "Corina", kind: "message", text: "Hello after the switch" }));
+}, 40_000);
+
 it("does not print a resume hint when a seat fails during startup", () => {
   const config = tmp("failed-config");
   const cwd = tmp("failed-project");

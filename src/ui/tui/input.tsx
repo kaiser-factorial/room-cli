@@ -1,7 +1,7 @@
 import { Box, Text, useInput } from "ink";
 import { useState } from "react";
 import { SLASH_COMMANDS } from "../../commands.js";
-import { sanitizeForTerminal } from "../repl.js";
+import { sanitizeForTerminal } from "../terminal.js";
 
 export interface InputMember { name: string; colour?: number }
 export interface InputSpan { text: string; colour?: string }

@@ -254,6 +254,7 @@ describe("post limits", () => {
     const fakes = new Map<string, ToolSeat>();
     const script: Reply[] = [
       async (_p, call) => {
+        results.push(await call("post", { text: " [PASS] " }));
         results.push(await call("post", { text: "one" }));
         results.push(await call("post", { text: "one" }));
         results.push(await call("post", { text: "two" }));
@@ -279,6 +280,7 @@ describe("post limits", () => {
     await room.start();
     await room.say("@a go");
     expect(results).toEqual([
+      "Not posted: passing is for your final reply.",
       "Posted.",
       "error: Not posted: you just posted that.",
       "Posted.",

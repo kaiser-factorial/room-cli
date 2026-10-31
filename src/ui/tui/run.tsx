@@ -4,7 +4,7 @@
  * while seats work). Ctrl+C cancels the running round; a second one quits.
  */
 import { render } from "ink";
-import { runCommand } from "../../commands.js";
+import { runCommand, splitLeadingCommand } from "../../commands.js";
 import type { HumanChoice } from "../../permissions.js";
 import type { Room, RoomUI } from "../../room.js";
 import type { PermissionRequestView, SeatEvent } from "../../seat/types.js";
@@ -38,6 +38,9 @@ export class TuiUI implements RoomUI {
   status(line: string): void {
     this.store.status(line);
   }
+  pass(seat: string): void {
+    this.store.pass(seat);
+  }
 }
 
 /** Run until the human quits. `ready` is the room starting its seats; input waits for it. */
@@ -49,12 +52,21 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
   const handle = async (raw: string): Promise<void> => {
     const text = raw.trim();
     const [cmd, arg] = text.split(/\s+/);
-    if (text === "" || cmd === "/next") {
+    const prefixed = splitLeadingCommand(text);
+    const sendPrefixedMessage = () => {
+      if (!prefixed.message) return;
+      store.human(human, prefixed.message);
+      void room.say(prefixed.message).catch((err) => store.status(`error: ${(err as Error).message}`));
+    };
+    if (text === "" || text === "/next") {
       void room.continueRound().catch((err) => store.status(`error: ${(err as Error).message}`));
+    } else if (cmd === "/next") {
+      store.status("usage: /next (send a message without /next)");
     } else if (cmd === "/quit" || cmd === "/q") {
       app.unmount();
     } else if (cmd === "/help") {
       store.info(HELP.split("\n"));
+      sendPrefixedMessage();
     } else if (cmd === "/thoughts") {
       const modes: Record<string, ThoughtMode> = { on: "full", full: "full", brief: "brief", off: "off" };
       store.thoughts = modes[arg ?? ""] ?? (store.thoughts === "brief" ? "full" : "brief");
@@ -66,8 +78,9 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
       store.show(arg);
     } else if (text.startsWith("/")) {
       const lines: Array<{ text: string; dim?: boolean }> = [];
-      await runCommand(room, text, (text, style) => lines.push({ text, dim: style?.dim }));
+      await runCommand(room, prefixed.command, (text, style) => lines.push({ text, dim: style?.dim }));
       store.info(lines);
+      sendPrefixedMessage();
     } else {
       // Seats answer while the input stays open: a message never waits for the last one's replies.
       void room.say(text).catch((err) => store.status(`error: ${(err as Error).message}`));
@@ -115,6 +128,7 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
           ].filter(Boolean)
         }
         onSubmit={onSubmit}
+        skills={() => room.skillLibrary.active}
       />
     </>,
     { exitOnCtrlC: false },

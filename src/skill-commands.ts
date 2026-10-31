@@ -3,7 +3,7 @@ import { filterSkills, originsOf, readSkill, resolveSkill, skillLabel, type Skil
 export type CommandOutput = (line: string, style?: {
   dim?: boolean;
 }) => void;
-function argumentsOf(args: string[]): {
+export function parseSkillArguments(args: string[]): {
   rest: string[];
   filter: SkillFilter;
   source?: string;
@@ -62,7 +62,7 @@ export function printSkills(all: Skill[], matches: Skill[], active: Skill[], out
 }
 export async function runSkillCommand(room: Room, cmd: string, args: string[], out: CommandOutput): Promise<void> {
   try {
-    const a = argumentsOf(args), lib = room.skillLibrary;
+    const a = parseSkillArguments(args), lib = room.skillLibrary;
     if (cmd === "/skill-market") {
       if (a.refresh)
         for (const line of await lib.refresh(a.filter, line => room.opts.ui.status(line)))

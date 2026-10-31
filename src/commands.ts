@@ -58,6 +58,18 @@ export const SLASH_COMMANDS = [...ROOM_COMMANDS, ...INPUT_COMMANDS];
 export const commandHelp = (commands: SlashCommand[]) => commands.map((c) => `  ${[c.name, c.args].filter(Boolean).join(" ").padEnd(34)} ${c.description}`).join("\n");
 export const COMMAND_HELP = commandHelp(ROOM_COMMANDS);
 
+/** Commands with no arguments can lead a message on the same input line. */
+const MESSAGE_PREFIX_COMMANDS = new Set(["/parallel", "/sequential", "/seats", "/sync", "/context", "/help"]);
+
+export function splitLeadingCommand(input: string): { command: string; message: string } {
+  const text = input.trim();
+  const firstSpace = text.search(/\s/);
+  if (firstSpace < 0) return { command: text, message: "" };
+  const command = text.slice(0, firstSpace);
+  if (!MESSAGE_PREFIX_COMMANDS.has(command)) return { command: text, message: "" };
+  return { command, message: text.slice(firstSpace).trim() };
+}
+
 export async function runCommand(room: Room, text: string, out: CommandOutput): Promise<void> {
   const [cmd, ...args] = text.trim().split(/\s+/);
   switch (cmd) {

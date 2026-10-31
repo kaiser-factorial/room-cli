@@ -131,6 +131,15 @@ describe("room acp", () => {
     const seats = await ed.prompt(s.sessionId, "/seats");
     expect(seats.text).toMatch(/^```\n {2}room mode: sequential\n {2}a +mode default/);
 
+    const combined = await ed.prompt(s.sessionId, "/parallel >> say switched");
+    expect(combined.text).toContain("room mode: parallel");
+    expect(combined.text).toContain("**a>** switched");
+    expect(combined.text).toContain("**b>** switched");
+    expect(ed.updates).toContainEqual(expect.objectContaining({
+      sessionId: s.sessionId,
+      update: expect.objectContaining({ sessionUpdate: "current_mode_update", currentModeId: "parallel" }),
+    }));
+
     // Two sessions are two rooms.
     const s2 = await ed.agent.request(acp.methods.agent.session.new, { cwd, mcpServers: [] });
     expect(s2.sessionId).not.toBe(s.sessionId);
@@ -189,6 +198,7 @@ describe("room acp", () => {
     expect(r.stopReason).toBe("cancelled");
     expect(Date.now() - started).toBeLessThan(4000);
     expect(r.text).toMatch(/\[room\] round cancelled/);
+    expect(r.text).not.toContain("a: PASS");
     const transcript = readFileSync(managedTranscriptPath(sessionId), "utf8")
       .trim()
       .split("\n")

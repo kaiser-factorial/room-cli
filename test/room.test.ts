@@ -67,6 +67,23 @@ class FakeSeat implements Seat {
       if (text) yield { type: "text", text };
       throw new Error(error);
     }
+    if (reply.startsWith("CHUNKS:")) {
+      for (const text of reply.slice(7).split("|")) yield { type: "text", text };
+      yield { type: "stop", stopReason: "end_turn" };
+      return;
+    }
+    if (reply === "PASS_TOOL_MORE" || reply === "PASS_TOOL_ONLY") {
+      yield { type: "text", text: "[PASS]" };
+      yield { type: "tool_call", id: "t", title: "Read notes", kind: "read" };
+      if (reply === "PASS_TOOL_MORE") yield { type: "text", text: " explanation" };
+      yield { type: "stop", stopReason: "end_turn" };
+      return;
+    }
+    if (reply === "CANCEL_PASS") {
+      yield { type: "text", text: "[PASS]" };
+      yield { type: "stop", stopReason: "cancelled" };
+      return;
+    }
     if (reply.startsWith("ASK:") && this.decide) {
       const title = reply.slice(4);
       const answer = await this.decide({
@@ -217,6 +234,67 @@ describe("Room", () => {
     await room.start();
     return { room, fakes, ui };
   }
+
+  it("records chunked uppercase and lowercase passes without streaming their marker as chat", async () => {
+    const events: Array<{ seat: string; ev: SeatEvent }> = [];
+    const passes: string[] = [];
+    const ui = { ...quietUI(), seatEvent: (seat: string, ev: SeatEvent) => events.push({ seat, ev }), pass: (seat: string) => passes.push(seat) };
+    const { room } = await open({ a: ["CHUNKS:  [|PA|SS|]  "], b: ["[pass]"] }, ui);
+    await room.say("hello");
+    expect(room.transcript.entries.filter((e) => e.from === "a" || e.from === "b").map((e) => [e.from, e.kind, e.text])).toEqual([
+      ["a", "pass", ""],
+      ["b", "pass", ""],
+    ]);
+    expect(events.filter(({ ev }) => ev.type === "text")).toEqual([]);
+    expect(passes).toEqual(["a", "b"]);
+  });
+
+  it("streams a substantive reply that begins with the pass marker", async () => {
+    const events: Array<{ seat: string; ev: SeatEvent }> = [];
+    const passes: string[] = [];
+    const ui = { ...quietUI(), seatEvent: (seat: string, ev: SeatEvent) => events.push({ seat, ev }), pass: (seat: string) => passes.push(seat) };
+    const { room } = await open({ a: ["CHUNKS:[|PASS|] and more"], b: ["[pass]"] }, ui);
+    await room.say("hello");
+    expect(room.transcript.entries.find((e) => e.from === "a")).toMatchObject({ kind: "message", text: "[PASS] and more" });
+    expect(events.filter(({ seat, ev }) => seat === "a" && ev.type === "text").map(({ ev }) => (ev as { text: string }).text).join("")).toBe("[PASS] and more");
+    expect(passes).toEqual(["b"]);
+  });
+
+  it("keeps text and tool events in stream order while a pass prefix is unresolved", async () => {
+    const events: SeatEvent[] = [];
+    const ui = { ...quietUI(), seatEvent: (seat: string, ev: SeatEvent) => { if (seat === "a") events.push(ev); } };
+    const { room } = await open({ a: ["PASS_TOOL_MORE"], b: ["[pass]"] }, ui);
+    await room.say("hello");
+    expect(room.transcript.entries.find((e) => e.from === "a")).toMatchObject({ kind: "message", text: "[PASS] explanation" });
+    expect(events.map((ev) => ev.type === "text" ? `text:${ev.text}` : ev.type)).toEqual([
+      "text:[PASS]",
+      "tool_call",
+      "text: explanation",
+      "stop",
+    ]);
+  });
+
+  it("keeps tool activity but hides the exact pass marker", async () => {
+    const events: SeatEvent[] = [];
+    const passes: string[] = [];
+    const ui = { ...quietUI(), seatEvent: (seat: string, ev: SeatEvent) => { if (seat === "a") events.push(ev); }, pass: (seat: string) => passes.push(seat) };
+    const { room } = await open({ a: ["PASS_TOOL_ONLY"], b: ["[pass]"] }, ui);
+    await room.say("hello");
+    expect(room.transcript.entries.find((e) => e.from === "a")).toMatchObject({ kind: "pass", text: "" });
+    expect(events.map((ev) => ev.type)).toEqual(["tool_call", "stop"]);
+    expect(passes).toEqual(["a", "b"]);
+  });
+
+  it("does not present a cancelled pass marker as an intentional PASS", async () => {
+    const events: SeatEvent[] = [];
+    const passes: string[] = [];
+    const ui = { ...quietUI(), seatEvent: (seat: string, ev: SeatEvent) => { if (seat === "a") events.push(ev); }, pass: (seat: string) => passes.push(seat) };
+    const { room } = await open({ a: ["CANCEL_PASS"], b: ["[pass]"] }, ui);
+    await room.say("hello");
+    expect(room.transcript.entries.find((e) => e.from === "a")).toMatchObject({ kind: "pass", text: "" });
+    expect(events.map((ev) => ev.type)).toEqual(["stop"]);
+    expect(passes).toEqual(["b"]);
+  });
 
   it("records a failed turn as the room's note, not as the seat's message, and names the harness", async () => {
     const { room, fakes, ui } = await open({

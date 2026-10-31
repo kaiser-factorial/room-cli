@@ -57,6 +57,8 @@ export interface RoomUI {
   sideEnd?(seat: string): void;
   askHuman(req: PermissionRequestView): Promise<HumanChoice>;
   status(line: string): void;
+  /** A completed pass, displayed as room activity rather than seat reply text. */
+  pass?(seat: string): void;
   /** A seat posted mid-turn with the room's `post` tool. Without it: `status`. */
   posted?(seat: string, text: string): void;
   /** A limit tripped and the moderator is the human: let it through? Without it, it holds. */
@@ -151,6 +153,7 @@ export interface RoomState {
 
 /** Errors that retrying cannot fix before something outside the room changes. */
 const BENCH_NOW = /rate.?limit|session limit|usage limit|quota|auth(entication)? required|log ?in/i;
+const PASS_REPLY = /^\[pass\]$/i;
 
 /** The task in a reply whose first or last line is `[background] <task>`, else undefined. */
 export function backgroundTask(text: string): string | undefined {
@@ -214,6 +217,13 @@ interface TurnResult {
   stopReason: string;
   failure?: string;
   activity: Activity;
+}
+
+function displayPass(entry: Entry, result: TurnResult): boolean {
+  if (entry.kind !== "pass" || result.failure || result.stopReason !== "end_turn") return false;
+  const reply = result.text.trim();
+  // A cancelled turn may have emitted the marker before it was cut short.
+  return PASS_REPLY.test(reply) || !reply;
 }
 
 export class Room {
@@ -1130,6 +1140,7 @@ export class Room {
       ? { text: "", stopReason: "cancelled", activity: new Activity() }
       : await this.collectTurn(name, prompt, show, this.opts.backgroundTimeoutMs ?? 60 * 60_000);
     const entry = this.recordTurn(name, result);
+    if (displayPass(entry, result)) ui.pass?.(name);
     // It saw the room up to when it left, plus what it read with `inbox`, and not the rest said while it worked.
     this.state.cursors[name] = Math.max(snapshot, this.reading.get(name) ?? 0);
     this.reading.delete(name);
@@ -1260,15 +1271,48 @@ export class Room {
     this.active.add(name);
     // Once the turn is over (timed out included), anything its reader still yields is dropped.
     let open = true;
+    // Do not paint a pass token as a seat message while it streams. A real reply
+    // that starts with the same characters is released as soon as it differs.
+    let pendingText = "";
+    let pendingEvents: SeatEvent[] = [];
+    let showingText = false;
+    const couldBePass = (text: string): boolean => {
+      const candidate = text.trimStart().toLowerCase();
+      return !candidate || PASS.startsWith(candidate) || (candidate.startsWith(PASS) && !candidate.slice(PASS.length).trim());
+    };
+    const flushPending = (isPass: boolean) => {
+      for (const pending of pendingEvents) {
+        if (!isPass || pending.type !== "text") emit(pending);
+      }
+      pendingEvents = [];
+      pendingText = "";
+      showingText = true;
+    };
     try {
       await withTimeout(
         (async () => {
           for await (const ev of seat.prompt(prompt)) {
             if (!open) return;
-            emit(ev);
             result.activity.observe(ev);
-            if (ev.type === "text") result.text += ev.text;
-            if (ev.type === "stop") result.stopReason = ev.stopReason;
+            if (ev.type === "text") {
+              result.text += ev.text;
+              if (showingText) emit(ev);
+              else {
+                pendingEvents.push(ev);
+                pendingText += ev.text;
+                if (!couldBePass(pendingText)) flushPending(false);
+              }
+            } else {
+              if (ev.type === "stop") {
+                result.stopReason = ev.stopReason;
+                if (pendingEvents.length) flushPending(PASS_REPLY.test(pendingText.trim()));
+                emit(ev);
+              } else if (!showingText && pendingEvents.length) {
+                pendingEvents.push(ev);
+              } else {
+                emit(ev);
+              }
+            }
           }
         })(),
         timeoutMs,
@@ -1281,6 +1325,7 @@ export class Room {
       open = false;
       this.active.delete(name);
     }
+    if (pendingEvents.length) flushPending(PASS_REPLY.test(result.text.trim()));
     return result;
   }
 
@@ -1310,11 +1355,12 @@ export class Room {
     if (by && r.stopReason === "cancelled") {
       // Cut short by the human: what it had written stays, marked, and its tags wake nobody.
       this.cutNotes.set(name, `[room]: ${by} interrupted your last turn to say something. Read it first; pick your work back up only if it still stands.`);
+      if (PASS_REPLY.test(reply)) return this.transcript.append("room", "system", `${name} was interrupted by ${by}.`, steps);
       return reply
         ? this.transcript.append(name, "message", `${reply}\n\n(interrupted by ${by})`, steps, this.state.contextIds?.[name])
         : this.transcript.append("room", "system", `${name} was interrupted by ${by}.`, steps);
     }
-    return !reply || reply === PASS || r.stopReason === "cancelled"
+    return !reply || PASS_REPLY.test(reply) || r.stopReason === "cancelled"
       ? this.transcript.append(name, "pass", "", steps, this.state.contextIds?.[name])
       : this.transcript.append(name, "message", reply, steps, this.state.contextIds?.[name]);
   }
@@ -1350,6 +1396,7 @@ export class Room {
     const result = await this.collectTurn(name, prompt, how.emit ?? ((ev) => ui.seatEvent(name, ev)));
     await how.after;
     const entry = this.recordTurn(name, result);
+    if (displayPass(entry, result)) ui.pass?.(name);
     this.state.cursors[name] = this.seenThrough(name, Math.max(snapshot, this.reading.get(name) ?? 0));
     this.reading.delete(name);
 
@@ -1730,7 +1777,7 @@ export class Room {
   /** Post now, mid-turn. Tags on its first or last line wake seats as a reply's would. */
   private async post(seat: string, text: string): Promise<string> {
     if (!this.active.has(seat)) throw new Error("post works during your turn only; reply normally instead");
-    if (text === PASS) return "Not posted: passing is for your final reply.";
+    if (PASS_REPLY.test(text.trim())) return "Not posted: passing is for your final reply.";
     const limit = this.opts.postLimit ?? 3;
     const gap = this.opts.postGapMs ?? 5000;
     const mine = this.posts.get(seat) ?? { count: 0, at: 0, text: "" };

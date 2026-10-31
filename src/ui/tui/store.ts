@@ -9,14 +9,14 @@ import { EventEmitter } from "node:events";
 import type { HumanChoice } from "../../permissions.js";
 import type { PermissionRequestView, SeatEvent } from "../../seat/types.js";
 import { renderToolContent } from "../render.js";
-import { sanitizeForTerminal } from "../repl.js";
+import { sanitizeForTerminal } from "../terminal.js";
 import { ToolView } from "../tools.js";
 
 export type Part = { type: "text"; text: string; dim?: boolean } | { type: "tool"; line: string } | { type: "thought"; text: string };
 
 export interface Block {
   id: number;
-  kind: "seat" | "human" | "status" | "info";
+  kind: "seat" | "human" | "status" | "info" | "pass";
   seat?: string;
   /** A background seat's block, drawn behind its gutter. */
   bg?: boolean;
@@ -77,6 +77,11 @@ export class TuiStore extends EventEmitter {
 
   status(line: string): void {
     this.finished.push(this.block("status", [{ type: "text", text: sanitizeForTerminal(line) }]));
+    this.changed();
+  }
+
+  pass(seat: string): void {
+    this.finished.push(this.block("pass", [{ type: "text", text: `${sanitizeForTerminal(seat)}: PASS` }], seat));
     this.changed();
   }
 

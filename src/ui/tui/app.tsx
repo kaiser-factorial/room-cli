@@ -9,7 +9,10 @@ import { useEffect, useState } from "react";
 import { THOUGHT_BRIEF, type Block, type Part, type ThoughtMode, type TuiStore } from "./store.js";
 import { renderMarkdown } from "../markdown.js";
 import { InputText, RoomInput } from "./input.js";
+import { SkillPicker } from "./skill-picker.js";
 import { ThoughtView } from "./thoughts.js";
+import { parseSkillArguments } from "../../skill-commands.js";
+import type { Skill, SkillFilter } from "../../skills.js";
 
 export interface SeatChip {
   name: string;
@@ -27,6 +30,8 @@ export interface AppProps {
   seats: () => SeatChip[];
   flags: () => string[];
   onSubmit: (text: string) => void;
+  /** Active skills offered by /skills; selected instructions are read without activation. */
+  skills?: () => Skill[];
   /** Lines a live block keeps on screen; the rest scrolls into view when it finishes. */
   liveLines?: number;
 }
@@ -64,6 +69,7 @@ function tail(parts: Part[], max: number): { parts: Part[]; hidden: number } {
 
 export function BlockView({ block, chip, human, live, maxLines, thoughts = "brief", chips = [] }: { block: Block; chip?: SeatChip; human: string; live?: boolean; maxLines?: number; thoughts?: ThoughtMode; chips?: SeatChip[] }) {
   if (block.kind === "status") return <Text dimColor>{`  [room] ${(block.parts[0] as { text: string }).text}`}</Text>;
+  if (block.kind === "pass") return <Text dimColor italic>{`  ${(block.parts[0] as { text: string }).text}`}</Text>;
   if (block.kind === "info") {
     return (
       <Box flexDirection="column" marginTop={1}>
@@ -171,10 +177,23 @@ function QuestionBar({ store, chips }: { store: TuiStore; chips: SeatChip[] }) {
   );
 }
 
-export function App({ store, human, room, seats, flags, onSubmit, liveLines = 14 }: AppProps) {
+export function App({ store, human, room, seats, flags, onSubmit, skills, liveLines = 14 }: AppProps) {
   const [, setTick] = useState(0);
   const [value, setValue] = useState("");
   const [expanded, setExpanded] = useState(false);
+  const [skillFilter, setSkillFilter] = useState<SkillFilter | undefined>();
+  const submit = (text: string) => {
+    if (skills && /^\/skills(?:\s|$)/.test(text.trim())) {
+      try {
+        const parsed = parseSkillArguments(text.trim().split(/\s+/).slice(1));
+        setSkillFilter({ ...parsed.filter, query: parsed.rest.join(" ") });
+      } catch (err) {
+        store.status((err as Error).message);
+      }
+      return;
+    }
+    onSubmit(text);
+  };
   useInput((input, key) => {
     if (key.ctrl && input === "e") setExpanded((v) => !v);
   });
@@ -193,24 +212,25 @@ export function App({ store, human, room, seats, flags, onSubmit, liveLines = 14
       <Static items={[...store.finished]}>
         {(b) => <BlockView key={b.id} block={b} chip={chipOf(b)} chips={chips} human={human} thoughts={store.thoughts} />}
       </Static>
-      {expanded && !asking ? <ThoughtView store={store} members={chips} /> : [...store.live.values()].map((b) => (
+      {skillFilter ? null : expanded && !asking ? <ThoughtView store={store} members={chips} /> : [...store.live.values()].map((b) => (
         <BlockView key={b.id} block={b} chip={chipOf(b)} human={human} live maxLines={liveLines} thoughts={store.thoughts} />
       ))}
       <StatusBar chips={chips} doing={store.doing} flags={flags()} room={room} />
       {asking ? (
         <QuestionBar store={store} chips={chips} />
-      ) : (
+      ) : !skillFilter ? (
         <Box flexDirection="column">
           <RoomInput
             value={value}
             onChange={setValue}
-            onSubmit={onSubmit}
+            onSubmit={submit}
             members={chips}
             human={human}
           />
           <Text dimColor>{`/ commands · Ctrl+E ${expanded ? "collapse" : "expand"} thinking`}</Text>
         </Box>
-      )}
+      ) : null}
+      {skillFilter ? <SkillPicker skills={skills?.() ?? []} filter={skillFilter} onClose={() => setSkillFilter(undefined)} active={!asking} /> : null}
     </>
   );
 }

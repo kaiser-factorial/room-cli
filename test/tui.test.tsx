@@ -12,6 +12,17 @@ const SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 const strip = (s: string | undefined) => (s ?? "").replace(SGR, "");
 
 describe("TuiStore", () => {
+  it("renders a pass as dim room activity rather than an agent message", async () => {
+    const store = new TuiStore();
+    store.pass("codex");
+    expect(store.finished[0]).toMatchObject({ kind: "pass", seat: "codex", parts: [{ text: "codex: PASS" }] });
+    const ui = render(<App store={store} human="Corina" room="r" seats={() => []} flags={() => []} onSubmit={() => {}} />);
+    await tick();
+    const frame = strip(ui.lastFrame());
+    expect(frame).toContain("codex: PASS");
+    expect(frame).not.toContain("[pass]");
+    ui.unmount();
+  });
   it("keeps provenance dim without dimming the skill title", () => {
     const store=new TuiStore();
     store.info([{text:"✓ pdf — Read PDFs"},{text:"    from claude / vendor",dim:true}]);

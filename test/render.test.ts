@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { compactDiff, renderToolContent } from "../src/ui/render.js";
+import { ReplUI, type LineSource } from "../src/ui/repl.js";
+
+it("renders a pass as a dim notice in the REPL", () => {
+  const chunks: string[] = [];
+  const lines = { write(text: string) { chunks.push(text); return false; } } as LineSource;
+  const ui = new ReplUI(lines, true);
+  ui.pass("codex");
+  const rendered = chunks.join("");
+  expect(rendered).toContain("\u001b[2m  codex: PASS\u001b[22m");
+  expect(rendered).not.toContain("[pass]");
+});
 
 describe("compactDiff", () => {
   it("shows only the changed lines of a small edit in a bigger file", () => {

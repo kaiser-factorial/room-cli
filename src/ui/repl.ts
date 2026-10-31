@@ -9,12 +9,15 @@
 import { MarkdownLines } from "./markdown.js";
 import readline from "node:readline";
 import type { HumanChoice } from "../permissions.js";
-import { COMMAND_HELP, INPUT_COMMANDS, commandHelp, runCommand } from "../commands.js";
+import { COMMAND_HELP, INPUT_COMMANDS, commandHelp, runCommand, splitLeadingCommand } from "../commands.js";
 import type { Room, RoomUI } from "../room.js";
 import type { PermissionRequestView, SeatEvent, ToolContentView } from "../seat/types.js";
 import { seatColour } from "./colours.js";
 import { renderToolContent } from "./render.js";
 import { ToolView } from "./tools.js";
+import { browseSkillsInRepl } from "./skill-picker.js";
+import { sanitizeForTerminal } from "./terminal.js";
+export { sanitizeForTerminal } from "./terminal.js";
 
 export type ThoughtMode = "brief" | "full" | "off";
 const THOUGHT_BRIEF = 110;
@@ -23,21 +26,10 @@ export const HELP = `commands:
   <text>                 say something; every seat answers in order
   @seat <text>           say something to one seat (several: @a @b)
   <empty line> or /next  another round with no new message
+  /parallel <text>      switch mode, then send <text> (also /sequential)
+  Commands with arguments use the rest of the line as their arguments.
 ${COMMAND_HELP}
 ${commandHelp(INPUT_COMMANDS)}`;
-
-/**
- * Seat text goes to the terminal raw, so a seat could emit escape sequences
- * that retitle the window, move the cursor, or hide text. Strip them, and
- * every control character except newline and tab.
- */
-export function sanitizeForTerminal(text: string): string {
-  return text
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "") // OSC ... BEL or ST
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "") // CSI
-    .replace(/\u001b[@-Z\\-_]/g, "") // other two-byte escapes
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
-}
 
 /** Queued lines from a readline interface. `ask` resolves null when stdin closes. */
 export class LineSource {
@@ -109,6 +101,10 @@ export class LineSource {
   /** Whether a prompt is on screen, waiting for the human. */
   get prompting(): boolean {
     return this.stack.length > 0;
+  }
+
+  get terminal(): boolean {
+    return Boolean(this.rl.terminal);
   }
 
   /**
@@ -479,6 +475,14 @@ export class ReplUI implements RoomUI {
     this.speaker = undefined;
   }
 
+  pass(seat: string): void {
+    this.gap();
+    this.out.write(this.style.dim(`  ${sanitizeForTerminal(seat)}: PASS`) + "\n");
+    this.lineStart = true;
+    this.speaker = undefined;
+    this.lastSeat = undefined;
+  }
+
   private newline(): void {
     if (!this.lineStart) {
       this.out.write("\n");
@@ -497,9 +501,11 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
     ui.inputEnded();
     if (line === null) break; // stdin closed
     const text = line.trim();
+    const { command, message } = splitLeadingCommand(text);
     if (text === "/quit" || text === "/q") break;
-    if (text === "/help") {
+    if (command === "/help") {
       out.write(HELP + "\n");
+      if (message) void room.say(message).catch((err) => ui.status(`error: ${(err as Error).message}`));
       continue;
     }
     const [cmd, arg] = text.split(/\s+/);
@@ -519,6 +525,10 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
       ui.show(arg);
       continue;
     }
+    if (cmd === "/skills" && lines.terminal) {
+      await browseSkillsInRepl(room, text, (prompt) => lines.ask(prompt), (line) => out.write(sanitizeForTerminal(line) + "\n"));
+      continue;
+    }
     // Seats answer while the prompt stays open: nothing here waits for them.
     const report = (err: unknown) => ui.status(`error: ${(err as Error).message}`);
     if (text === "" || text === "/next") {
@@ -526,7 +536,8 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
       continue;
     }
     if (text.startsWith("/")) {
-      await runCommand(room, text, (l, style) => out.write((style?.dim && out.isTTY ? `\x1b[2m${sanitizeForTerminal(l)}\x1b[22m` : sanitizeForTerminal(l)) + "\n"));
+      await runCommand(room, command, (l, style) => out.write((style?.dim && out.isTTY ? `\x1b[2m${sanitizeForTerminal(l)}\x1b[22m` : sanitizeForTerminal(l)) + "\n"));
+      if (message) void room.say(message).catch(report);
       continue;
     }
     void room.say(text).catch(report);

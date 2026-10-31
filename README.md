@@ -120,9 +120,19 @@ The human can manage skills during a room:
 /skill-market add pdf --source hermes     # names also work when unambiguous
 ```
 
-Use `--offset 20` for the next result page. Search results show provenance in dim
-text; **✓** means those instruction bytes are available in Room. The import
-summary checks currently active native skills against Room's current catalog.
+In the TUI, `/skills` opens a compact browser. Type to search, use **↑↓** (or
+**PgUp/PgDn**) to move through the list, and press **Enter** to read the
+selected skill's instructions. The instructions scroll in the same window;
+**Esc** returns to the list, then closes it. This reads a skill without
+activating or importing it. In the streaming REPL, `/skills` shows six entries
+at a time: type a search, use `n`/`p` for pages, enter a shown number to read
+its instructions, and `q` to return or close. `room start --tui` gives the
+arrow-key browser.
+
+Use `--offset 20` for the next `/skill-market` result page. Marketplace
+results show provenance in dim text; **✓** means those instruction bytes are
+available in Room. The import summary checks currently active native skills
+against Room's current catalog.
 Every add/import deduplicates automatically. `add <package-id>` also works when
 the package has exactly one skill; otherwise it lists the skills for selection.
 
@@ -300,11 +310,16 @@ and not only on its summary:
 Your message posts at once, even while seats are working. An untagged
 message wakes every seat; `@a @b` wakes those seats, one after
 another; `@all` wakes everyone; an empty line runs everyone again with
-nothing new. A seat replying `[pass]` is recorded as a pass. In a git
-repo, each seat works in its own desk (below) and its work lands on the
-room's branch, so `git log` and `git blame` say who did what. Conversation
-state and transcript live in the global Room config; the project's `.room/`
-holds only its ignored worktrees.
+nothing new. The no-argument commands `/parallel`, `/sequential`, `/seats`,
+`/sync`, `/context`, and `/help` can lead a message on the same line:
+`/parallel @a check the parser` changes the mode, then sends `@a check the
+parser`. Commands such as `/pin add`, `/check`, and `/bg` use the rest of the
+line as their arguments. A seat replying `[pass]` or `[PASS]` is recorded as a
+pass and shown as a dim `seat: PASS` notice. In a git repo, each seat works
+in its own desk (below) and its work lands on the room's branch, so `git log`
+and `git blame` say who did what. Conversation state and transcript live in
+the global Room config; the project's `.room/` holds only its ignored
+worktrees.
 
 ### Desks
 
@@ -418,8 +433,9 @@ request the room never made, a non-JSON line) are shown once each, named.
   `/cap +10` releases them, `/cap 20` or `/cap off` changes the limit
   (`--cap` at start). Two seats trading short replies are paused; `@`
   either to go on. `/seats` shows who is next and both settings.
-- **Passing:** a seat replying `[pass]` is recorded as a pass. An empty
-  line runs another round, skipping any seat that passed and has seen
+- **Passing:** a seat replying `[pass]` (case insensitive) is recorded as a
+  pass and shown as a dim `seat: PASS` notice. An empty line runs another
+  round, skipping any seat that passed and has seen
   nothing new since.
 - **Parallel** (`/parallel`, `/sequential`, or `--parallel`): every queued
   seat answers the same snapshot at once, replies are shown one seat at a
