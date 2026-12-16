@@ -17,6 +17,8 @@ export interface Entry {
   from: string;
   kind: EntryKind;
   text: string;
+  /** Id of the entry this message is replying to, when given with /re. */
+  re?: number;
   /** The turn this entry closes, in order, when the seat made tool calls in it. */
   steps?: { seat: string; items: Step[] };
   /** Older rooms: the turn's tool calls, unordered. Read, no longer written. */
@@ -61,8 +63,9 @@ export class Transcript {
     return this.entries.length ? this.entries[this.entries.length - 1].id : 0;
   }
 
-  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"], contextId?: string): Entry {
+  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"], contextId?: string, re?: number): Entry {
     const entry: Entry = { id: this.last + 1, ts: new Date().toISOString(), from, kind, text };
+    if (re !== undefined) entry.re = re;
     if (steps?.items.some((i) => "tool" in i)) entry.steps = steps;
     if (contextId) entry.contextId = contextId;
     this.entries.push(entry);
@@ -96,7 +99,7 @@ export function neutralizeLabels(text: string): string {
  * The seat's own entries are skipped: its harness already holds them.
  * `trusted` names whose text is rendered verbatim (the human, the room).
  */
-export function renderDelta(entries: Entry[], forSeat: string, trusted: string[] = [], currentContextId?: string, includeUnscopedOwn = false, includeEntryIds = false): string {
+export function renderDelta(entries: Entry[], forSeat: string, trusted: string[] = [], currentContextId?: string, includeUnscopedOwn = false, includeEntryIds = false, allEntries?: Entry[]): string {
   const lines: string[] = [];
   for (const e of entries) {
     const ownContext = e.from === forSeat && (currentContextId === undefined || e.contextId === currentContextId || (!e.contextId && !includeUnscopedOwn));
@@ -120,9 +123,14 @@ export function renderDelta(entries: Entry[], forSeat: string, trusted: string[]
       continue;
     }
     switch (e.kind) {
-      case "message":
-        lines.push(`[${e.from}]: ${trusted.includes(e.from) ? e.text : neutralizeLabels(e.text)}`);
+      case "message": {
+        if (e.re !== undefined && allEntries) {
+          const parent = allEntries.find((p) => p.id === e.re);
+          if (parent) lines.push(`[room]: (↳ re #${parent.id} [${parent.from}]: ${parent.text.split("\n")[0].slice(0, 120)})`);
+        }
+        lines.push(`[${e.from}]${e.re !== undefined ? ` ↳ #${e.re}` : ""}: ${trusted.includes(e.from) ? e.text : neutralizeLabels(e.text)}`);
         break;
+      }
       case "pass":
         lines.push(`[room]: ${e.from} passed.`);
         break;

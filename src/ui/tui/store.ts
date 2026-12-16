@@ -20,6 +20,8 @@ export interface Block {
   seat?: string;
   /** A background seat's block, drawn behind its gutter. */
   bg?: boolean;
+  /** Entry id this human message replies to, when given with /re N. */
+  re?: number;
   parts: Part[];
 }
 
@@ -60,12 +62,14 @@ export class TuiStore extends EventEmitter {
     this.emit("change");
   }
 
-  private block(kind: Block["kind"], parts: Part[], seat?: string, bg?: boolean): Block {
-    return { id: this.nextId++, kind, seat, bg, parts };
+  private block(kind: Block["kind"], parts: Part[], seat?: string, bg?: boolean, re?: number): Block {
+    const b: Block = { id: this.nextId++, kind, seat, bg, parts };
+    if (re !== undefined) b.re = re;
+    return b;
   }
 
-  human(name: string, text: string): void {
-    this.finished.push(this.block("human", [{ type: "text", text }], name));
+  human(name: string, text: string, re?: number): void {
+    this.finished.push(this.block("human", [{ type: "text", text }], name, undefined, re));
     this.changed();
   }
 

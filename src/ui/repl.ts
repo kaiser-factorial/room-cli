@@ -531,6 +531,12 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
     }
     // Seats answer while the prompt stays open: nothing here waits for them.
     const report = (err: unknown) => ui.status(`error: ${(err as Error).message}`);
+    if (cmd === "/re") {
+      const m = /^\/re\s+(\d+)\s+([\s\S]+)$/.exec(text);
+      if (!m) { out.write("  usage: /re <id> <message>  — reply to entry #id\n"); continue; }
+      void room.say(m[2].trim(), Number(m[1])).catch(report);
+      continue;
+    }
     if (text === "" || text === "/next") {
       void room.continueRound().catch(report);
       continue;

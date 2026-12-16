@@ -713,11 +713,13 @@ export class Room {
    * (`@grok!`) interrupts that seat if it is busy. Resolves when the thread
    * this message starts has gone quiet.
    */
-  async say(text: string): Promise<RoundResult> {
+  async say(text: string, re?: number): Promise<RoundResult> {
     const { ui } = this.opts;
+    if (re !== undefined && !this.transcript.entries.some((e) => e.id === re))
+      throw new Error(`no transcript entry #${re} to reply to`);
     const { text: body } = parseAddress(text, this.seatNames);
     const tags = humanTags(text, this.seatNames);
-    const request = this.transcript.append(this.opts.human, "message", body);
+    const request = this.transcript.append(this.opts.human, "message", body, undefined, undefined, re);
     if (this.useDesks) void this.checkDirty();
     for (const t of tags.seats) if (this.benched.has(t)) this.unbench(t);
     // `!`: interrupt a busy seat so it reads this now.
@@ -1216,7 +1218,7 @@ export class Room {
         `This handoff includes ${delta.length} recent entries${firstId > 1 ? ` starting at #${firstId}; earlier entries are available through the room show tool` : ""}.\n` +
         (pins.length ? `Human-pinned notes (the #id locates the original transcript entry):\n${pins.map((p) => `- #${p.id}: ${p.text}`).join("\n")}\n` : "No pinned notes; older transcript entries remain available through the room show tool.\n");
     }
-    const rendered = renderDelta(delta, name, [this.opts.human, "room"], this.lease ? this.state.contextIds?.[name] : undefined, this.freshSessions.has(name), Boolean(handoff));
+    const rendered = renderDelta(delta, name, [this.opts.human, "room"], this.lease ? this.state.contextIds?.[name] : undefined, this.freshSessions.has(name), Boolean(handoff), this.transcript.entries);
     const instructions = buildPreamble({
       seat: config,
       seats: this.opts.seats,
@@ -1770,7 +1772,7 @@ export class Room {
     const from = this.reading.get(seat) ?? this.state.cursors[seat] ?? 0;
     const news = this.transcript.since(from).filter((e) => e.from !== seat);
     if (this.reading.has(seat)) this.reading.set(seat, this.transcript.last);
-    const text = renderDelta(news, seat, [this.opts.human, "room"]);
+    const text = renderDelta(news, seat, [this.opts.human, "room"], undefined, undefined, undefined, this.transcript.entries);
     return text || "Nothing new.";
   }
 

@@ -83,6 +83,7 @@ export function BlockView({ block, chip, human, live, maxLines, thoughts = "brie
     return (
       <Box marginTop={1}>
         <Text bold>{`${human}> `}</Text>
+        {block.re !== undefined && <Text dimColor>{`↳ #${block.re} `}</Text>}
         <InputText value={(block.parts[0] as { text: string }).text} members={chips} />
       </Box>
     );

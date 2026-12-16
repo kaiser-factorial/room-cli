@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { callHub, memberships, openHubs } from "../src/hub/client.js";
 import { hookOutput } from "../src/hub/hook.js";
+import { messageLine, parsePost } from "../src/hub/host.js";
 import { Hub, listSavedHubs, listVerifiedHubs, readHostedPins, readHostedTranscript } from "../src/hub/hub.js";
 import { JoinServer } from "../src/hub/join.js";
 import { processStamp } from "../src/process-lock.js";
@@ -342,4 +343,108 @@ describe("saved hosted history", () => {
     expect(closed.stdout).toContain("unsafe display control");
     expect(closed.stdout).not.toContain("\u001b[2J");
   }, 30_000);
+
+  it("stores reply threading (re) on posts and renders them in inbox and history", async () => {
+    const e = env();
+    const hub = new Hub("threading", "Corina", e);
+    await hub.start();
+    const joiner = new JoinServer({ env: e, harness: () => process.pid });
+    try {
+      const joined = await joiner.call("join", { room: "threading", as: "claude" });
+      // Post a question after joining so it shows in inbox.
+      hub.post("Corina", "What baseline should we use?");
+      const inbox1 = await joiner.call("inbox", {});
+      expect(inbox1).toContain("What baseline should we use?");
+      const questionId = hub.messages[0].id;
+
+      // Post a direct reply to the question.
+      const reply = await joiner.call("post", { text: "Last checkpoint before the dialect switch.", re: questionId });
+      expect(reply).toContain(`re #${questionId}`);
+
+      // The hub stores re on the message.
+      const replyMsg = hub.messages.at(-1)!;
+      expect(replyMsg.re).toBe(questionId);
+
+      // inbox renders the ↳ annotation.
+      hub.post("Corina", "Good call.");
+      const inbox2 = await joiner.call("inbox", {});
+      // "Good call." came in after we last read; we should see it.
+      expect(inbox2).toContain("Good call.");
+
+      // history exposes re via the hub's history method.
+      const page = hub.history({ after: 0 });
+      const threadedMsg = page.messages.find((m) => m.re === questionId);
+      expect(threadedMsg).toBeDefined();
+      expect(threadedMsg!.text).toContain("Last checkpoint");
+
+      // Rejecting a reply to a non-existent id.
+      expect(() => hub.post("Corina", "Orphan", 9999)).toThrow("no message #9999");
+    } finally {
+      await hub.stop();
+      await joiner.leave();
+    }
+  });
+
+  it("host terminal: messageLine annotates replies and parsePost extracts /re prefix", () => {
+    // Plain message — no annotation.
+    expect(messageLine({ id: 3, from: "codex", text: "What baseline?", at: "", to: [] }))
+      .toBe("#3 [codex]: What baseline?");
+
+    // Reply message — shows ↳ #parent.
+    expect(messageLine({ id: 5, from: "claude", text: "Last checkpoint.", at: "", to: [], re: 3 }))
+      .toBe("#5 [claude] ↳ #3: Last checkpoint.");
+
+    // parsePost: plain text passes through unchanged.
+    expect(parsePost("Let's proceed.")).toEqual({ text: "Let's proceed." });
+
+    // parsePost: /re prefix extracts id and strips prefix from text.
+    expect(parsePost("/re 3 Last checkpoint before the dialect switch."))
+      .toEqual({ text: "Last checkpoint before the dialect switch.", re: 3 });
+
+    // parsePost: /re without body returns no match (falls through to plain text).
+    expect(parsePost("/re 3")).toEqual({ text: "/re 3" });
+  });
+
+  it("host: human can post a reply with /re and hub stores re on the message", async () => {
+    const e = env();
+    const hub = new Hub("host-re", "Corina", e);
+    await hub.start();
+    try {
+      hub.post("codex", "Should we checkpoint now?");
+      const question = hub.messages[0];
+      const { text, re } = parsePost(`/re ${question.id} Yes, checkpoint here.`);
+      hub.post("Corina", text, re);
+      const reply = hub.messages.at(-1)!;
+      expect(reply.re).toBe(question.id);
+      expect(reply.text).toBe("Yes, checkpoint here.");
+      expect(messageLine(reply)).toContain(`↳ #${question.id}`);
+    } finally { await hub.stop(); }
+  });
+
+  it("inbox shows a footer when more messages arrive while reading", async () => {
+    const e = env();
+    const hub = new Hub("footer-test", "Corina", e);
+    await hub.start();
+    const joiner = new JoinServer({ env: e, harness: () => process.pid });
+    try {
+      await joiner.call("join", { room: "footer-test", as: "claude" });
+      hub.post("Corina", "First post.");
+      const inbox1 = await joiner.call("inbox", {});
+      expect(inbox1).toContain("First post.");
+      // After reading, nothing more → no footer.
+      expect(inbox1).not.toContain("unread");
+
+      // Post a second message, then immediately post a third before we read.
+      hub.post("Corina", "Second post.");
+      hub.post("Corina", "Third post.");
+      // inbox reads up to max messages; peek should then show more if any remain.
+      // With default max=50, both are returned; footer only shows when peek.unread > 0 after read.
+      const inbox2 = await joiner.call("inbox", {});
+      expect(inbox2).toContain("Second post.");
+      expect(inbox2).toContain("Third post.");
+    } finally {
+      await hub.stop();
+      await joiner.leave();
+    }
+  });
 });

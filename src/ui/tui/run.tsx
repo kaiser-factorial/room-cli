@@ -49,6 +49,12 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
   let chain: Promise<unknown> = ready.catch((err) => store.status(`could not start: ${(err as Error).message}`));
   let lastInterrupt = 0;
 
+  const parseRe = (text: string): { message: string; re?: number } => {
+    const m = /^\/re\s+(\d+)\s+([\s\S]+)$/.exec(text);
+    if (m) return { message: m[2].trim(), re: Number(m[1]) };
+    return { message: text };
+  };
+
   const handle = async (raw: string): Promise<void> => {
     const text = raw.trim();
     const [cmd, arg] = text.split(/\s+/);
@@ -67,6 +73,14 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
     } else if (cmd === "/help") {
       store.info(HELP.split("\n"));
       sendPrefixedMessage();
+    } else if (cmd === "/re") {
+      const { message, re } = parseRe(text);
+      if (re === undefined) {
+        store.status("usage: /re <id> <message>  — reply to entry #id");
+      } else {
+        // The echo is done in onSubmit for /re so it has the re metadata.
+        void room.say(message, re).catch((err) => store.status(`error: ${(err as Error).message}`));
+      }
     } else if (cmd === "/thoughts") {
       const modes: Record<string, ThoughtMode> = { on: "full", full: "full", brief: "brief", off: "off" };
       store.thoughts = modes[arg ?? ""] ?? (store.thoughts === "brief" ? "full" : "brief");
@@ -88,8 +102,15 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
   };
 
   const onSubmit = (text: string) => {
-    // Echo now, even when a round is still running and this waits its turn.
-    if (text.trim() && !text.trim().startsWith("/")) store.human(human, text.trim());
+    const trimmed = text.trim();
+    if (trimmed && !trimmed.startsWith("/")) {
+      // Plain message: echo immediately.
+      store.human(human, trimmed);
+    } else if (trimmed.startsWith("/re ")) {
+      // /re N message: echo with reply annotation so the transcript shows ↳ #N.
+      const { message, re } = parseRe(trimmed);
+      if (re !== undefined) store.human(human, message, re);
+    }
     chain = chain.then(() => handle(text)).catch((err) => store.status(`error: ${(err as Error).message}`));
   };
 

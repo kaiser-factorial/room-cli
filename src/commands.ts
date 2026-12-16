@@ -48,6 +48,7 @@ export const ROOM_COMMANDS: SlashCommand[] = [
 export const INPUT_COMMANDS: SlashCommand[] = [
   { name: "/help", description: "Show all built-in commands" },
   { name: "/next", description: "Continue with no new message" },
+  { name: "/re", args: "<id> <message>", description: "Reply to a specific transcript entry by its id (#N)" },
   { name: "/thoughts", args: "[brief|full|off]", description: "Show thinking as a short line, in full, or hide it" },
   { name: "/show", args: "[n|seat]", description: "Show a tool call in full" },
   { name: "/verbose", args: "[on|off]", description: "Show tool calls in full as they stream" },

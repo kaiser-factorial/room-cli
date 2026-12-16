@@ -23,6 +23,8 @@ export interface HubMessage {
   at: string;
   /** Members tagged (@name), or ["all"]; empty when untagged. */
   to: string[];
+  /** Id of the message this is a reply to, when given with the `re` post param. */
+  re?: number;
 }
 
 /** A note pinned by the human, backed by an entry in the shared transcript. */
@@ -277,11 +279,13 @@ export class Hub {
     this.system(`${m.name} left.`);
   }
 
-  post(from: string, text: string): HubMessage {
+  post(from: string, text: string, re?: number): HubMessage {
     this.assertOwned();
     if (text.trim().length > MAX_POST_CHARS) throw new Error(`a room post is limited to ${MAX_POST_CHARS} characters`);
+    if (re !== undefined && !this.messages.some((m) => m.id === re)) throw new Error(`no message #${re} to reply to`);
     const names = [...this.members.values()].map((m) => m.name).concat(this.human);
     const msg: HubMessage = { id: this.lastId + 1, from, text: text.trim(), at: new Date().toISOString(), to: tagsIn(text, names.filter((n) => n !== from)) };
+    if (re !== undefined) msg.re = re;
     this.messages.push(msg);
     this.ensurePrivateDir();
     appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n", { mode: 0o600 });
@@ -348,10 +352,10 @@ export class Hub {
     writeFileSync(pinsFile(this.name, this.env), JSON.stringify(this.pins, null, 2) + "\n", { mode: 0o600 });
   }
 
-  postAs(token: string, text: string): HubMessage {
+  postAs(token: string, text: string, re?: number): HubMessage {
     const m = this.member(token);
     if (!text.trim()) throw new Error("nothing to post");
-    return this.post(m.name, text);
+    return this.post(m.name, text, re);
   }
 
   /** Unread messages for a member, and they count as read. */
@@ -534,8 +538,10 @@ export class Hub {
       switch (body.op) {
         case "join":
           return send(res, 200, this.join(String(body.as ?? ""), { harness: body.harness ? String(body.harness) : undefined, history: Number(body.history ?? 10) }));
-        case "post":
-          return send(res, 200, this.postAs(token, String(body.text ?? "")));
+        case "post": {
+          const re = body.re !== undefined ? Number(body.re) : undefined;
+          return send(res, 200, this.postAs(token, String(body.text ?? ""), Number.isSafeInteger(re) ? re : undefined));
+        }
         case "read":
           return send(res, 200, { messages: this.read(token) });
         case "peek":

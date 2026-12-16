@@ -33,8 +33,8 @@ export const JOIN_TOOLS = [
   },
   {
     name: "post",
-    description: "Say something in the room. Tag someone with @name to ask them directly; @all for everyone. Keep it to what others need: outcomes, questions, decisions.",
-    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    description: "Say something in the room. Tag someone with @name to ask them directly; @all for everyone. Keep it to what others need: outcomes, questions, decisions. Pass re to reply to a specific message by its id (#N from inbox or history).",
+    inputSchema: { type: "object", properties: { text: { type: "string" }, re: { type: "integer", description: "Id of the message this post replies to." } }, required: ["text"] },
   },
   {
     name: "inbox",
@@ -138,10 +138,11 @@ export class JoinServer {
     switch (name) {
       case "post": {
         const text = String(args.text ?? "");
-        const m = await callHub<HubMessage>(this.hub!, "post", { token: me.token, text });
+        const re = typeof args.re === "number" && Number.isSafeInteger(args.re) ? args.re : undefined;
+        const m = await callHub<HubMessage>(this.hub!, "post", { token: me.token, text, re });
         const footer = await this.footer();
         const delivered = recovery && this.deliverRecovery();
-        return `${delivered ? delivered + "\n" : ""}Posted (#${m.id}).${footer}`;
+        return `${delivered ? delivered + "\n" : ""}Posted (#${m.id}${re !== undefined ? `, re #${re}` : ""}).${footer}`;
       }
       case "inbox": {
         if (recovery) {
@@ -150,7 +151,8 @@ export class JoinServer {
         }
         const r = await callHub<{ messages: HubMessage[] }>(this.hub!, "read", { token: me.token });
         this.seen(r.messages);
-        return r.messages.length ? render(r.messages) : "Nothing new.";
+        const footer = await this.footer();
+        return r.messages.length ? render(r.messages) + footer : `Nothing new.${footer}`;
       }
       case "wait": {
         if (recovery) {
@@ -298,7 +300,7 @@ export class JoinServer {
 }
 
 export function render(messages: HubMessage[]): string {
-  return messages.map((m) => `#${m.id} [${m.from}]${m.to.length ? ` → ${m.to.join(", ")}` : ""}: ${m.text}`).join("\n\n");
+  return messages.map((m) => `#${m.id} [${m.from}]${m.to.length ? ` → ${m.to.join(", ")}` : ""}${m.re !== undefined ? ` ↳ #${m.re}` : ""}: ${m.text}`).join("\n\n");
 }
 
 function renderPins(pins: HubPin[]): string {

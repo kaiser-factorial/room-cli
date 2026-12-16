@@ -1,4 +1,4 @@
-/** Strip terminal control sequences from text that may come from seats or skill files. */
+/* Strip terminal control sequences from text that may come from seats or skill files. */
 export function sanitizeForTerminal(text: string): string {
   return text
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "") // OSC ... BEL or ST
