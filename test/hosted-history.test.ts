@@ -8,7 +8,7 @@ import { callHub, memberships, openHubs } from "../src/hub/client.js";
 import { hookOutput } from "../src/hub/hook.js";
 import { messageLine, parsePost } from "../src/hub/host.js";
 import { Hub, listSavedHubs, listVerifiedHubs, readHostedPins, readHostedTranscript } from "../src/hub/hub.js";
-import { JoinServer } from "../src/hub/join.js";
+import { JoinServer, LOBBY_TOOLS, JOIN_TOOLS } from "../src/hub/join.js";
 import { processStamp } from "../src/process-lock.js";
 
 const dirs: string[] = [];
@@ -445,6 +445,39 @@ describe("saved hosted history", () => {
     } finally {
       await hub.stop();
       await joiner.leave();
+    }
+  });
+
+  it("tool list is lobby-only before join, full after join, and emits notifications/tools/list_changed on transition", async () => {
+    const e = env();
+    const hub = new Hub("notify-test", "Corina", e);
+    await hub.start();
+    const notifications: string[] = [];
+    const joiner = new JoinServer({ env: e, harness: () => 1, notify: () => notifications.push("tools_changed") });
+    try {
+      // Before joining: only rooms + join
+      const preJoin = await joiner.answer({ id: 1, method: "tools/list", params: {} });
+      expect((preJoin as { result: { tools: unknown[] } }).result.tools).toHaveLength(LOBBY_TOOLS.length);
+      expect((preJoin as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name)).toEqual(["rooms", "join"]);
+      expect(notifications).toHaveLength(0);
+
+      // initialize advertises listChanged capability
+      const init = await joiner.answer({ id: 0, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+      expect((init as { result: { capabilities: { tools: { listChanged: boolean } } } }).result.capabilities.tools.listChanged).toBe(true);
+
+      // join → notify fires, tools expand
+      await joiner.call("join", { as: "agent", room: "notify-test" });
+      expect(notifications).toHaveLength(1);
+      const postJoin = await joiner.answer({ id: 2, method: "tools/list", params: {} });
+      expect((postJoin as { result: { tools: unknown[] } }).result.tools).toHaveLength(JOIN_TOOLS.length);
+
+      // leave → notify fires again, tools shrink back
+      await joiner.leave();
+      expect(notifications).toHaveLength(2);
+      const afterLeave = await joiner.answer({ id: 3, method: "tools/list", params: {} });
+      expect((afterLeave as { result: { tools: unknown[] } }).result.tools).toHaveLength(LOBBY_TOOLS.length);
+    } finally {
+      await hub.stop();
     }
   });
 });

@@ -71,10 +71,15 @@ export const JOIN_TOOLS = [
   },
 ] as const;
 
+/** Tools available before joining a room (rooms + join only). */
+export const LOBBY_TOOLS = JOIN_TOOLS.filter((t) => t.name === "rooms" || t.name === "join");
+
 export interface JoinDeps {
   env?: NodeJS.ProcessEnv;
   /** The harness's pid, found once (tests pass their own). */
   harness?: () => number;
+  /** Called when the tool list changes (join ↔ leave) so the MCP client can re-fetch. */
+  notify?: () => void;
 }
 
 export class JoinServer {
@@ -119,6 +124,7 @@ export class JoinServer {
         this.hub = hub;
         this.me = { room: hub.name, name: r.name, token: r.token, port: hub.port, key: hub.key, harnessPid: (this.deps.harness ?? (() => harnessPid(process.pid, procInfo)))(), pid: process.pid, stamp: processStamp(process.pid), lastReadId: r.history.at(-1)?.id ?? 0 };
         saveMembership(this.me, this.deps.env);
+        this.deps.notify?.();
         const recent = r.history.filter((m) => m.from !== "room");
         return [
           `Joined ${hub.name} as ${r.name}, with ${hub.human}. You keep working as before; when something new is posted you get a short note beside a tool result, and you read it with inbox when you reach a good point.`,
@@ -189,6 +195,7 @@ export class JoinServer {
     this.pendingRecovery = undefined;
     dropMembership(me.pid, this.deps.env);
     await callHub(this.hub!, "leave", { token: me.token }, 2000).catch(() => undefined);
+    this.deps.notify?.();
   }
 
   private need(): Membership {
@@ -278,14 +285,14 @@ export class JoinServer {
       case "initialize":
         return ok({
           protocolVersion: typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : PROTOCOL,
-          capabilities: { tools: {} },
+          capabilities: { tools: { listChanged: true } },
           serverInfo: { name: "room", version: "0.0.1" },
           instructions: "Rooms on this machine where your session can talk with the human and other agents' sessions, then go back to its own work.",
         });
       case "ping":
         return ok({});
       case "tools/list":
-        return ok({ tools: JOIN_TOOLS });
+        return ok({ tools: this.me ? JOIN_TOOLS : LOBBY_TOOLS });
       case "tools/call":
         try {
           const text = await this.call(String(msg.params?.name ?? ""), (msg.params?.arguments ?? {}) as Record<string, unknown>);
@@ -308,7 +315,8 @@ function renderPins(pins: HubPin[]): string {
 }
 
 export function runJoinServer(): void {
-  const server = new JoinServer();
+  const TOOLS_CHANGED = JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} }) + "\n";
+  const server = new JoinServer({ notify: () => process.stdout.write(TOOLS_CHANGED) });
   const rl = createInterface({ input: process.stdin });
   // Replies may come out of order (a wait must not hold up a post); each carries its id.
   rl.on("line", (line) => {
