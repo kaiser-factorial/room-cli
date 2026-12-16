@@ -414,9 +414,10 @@ program
   .command("host <name>")
   .description("Host a room that sessions already running elsewhere (Claude Code, Grok) join through `room mcp`")
   .option("--human <name>", "your name in the room (default: the menu's, else Corina)")
-  .action(async (name: string, opts: { human?: string }) => {
+  .option("--topic <text>", "describe what the room is for (shown when sessions join)")
+  .action(async (name: string, opts: { human?: string; topic?: string }) => {
     const saved = withConfig(() => loadSettings());
-    await runHost(name, opts.human ?? saved.human ?? "Corina");
+    await runHost(name, opts.human ?? saved.human ?? "Corina", { topic: opts.topic });
   });
 
 program

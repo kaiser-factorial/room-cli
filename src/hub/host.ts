@@ -8,10 +8,14 @@ import { HARNESS_COLOURS } from "../ui/colours.js";
 import { MarkdownLines } from "../ui/markdown.js";
 import { sanitizeForTerminal } from "../ui/repl.js";
 import { callHub } from "./client.js";
-import { probeHub, Hub, readHubFile, type HubHistoryPage, type HubMessage, type HubPin } from "./hub.js";
+import { probeHub, Hub, readHubFile, short, type HubHistoryPage, type HubMessage, type HubPin } from "./hub.js";
 
 function pinLine(p: HubPin): string { return `#${p.id} [${sanitizeForTerminal(p.author)}]: ${sanitizeForTerminal(p.text)}`; }
-export function messageLine(m: HubMessage): string { return `#${m.id} [${sanitizeForTerminal(m.from)}]${m.re !== undefined ? ` ↳ #${m.re}` : ""}: ${sanitizeForTerminal(m.text)}`; }
+export function messageLine(m: HubMessage): string {
+  const snippet = m.reSnippet ? ` (${sanitizeForTerminal(m.reSnippet.from)}: "${sanitizeForTerminal(short(m.reSnippet.text, 60))}")` : "";
+  const reTag = m.re !== undefined ? ` ↳ #${m.re}${snippet}` : "";
+  return `#${m.id} [${sanitizeForTerminal(m.from)}]${reTag}: ${sanitizeForTerminal(m.text)}`;
+}
 
 function pinCommand(line: string): { action: "add" | "list" | "remove"; value?: string } | undefined {
   const m = /^\/pin\s+(add|list|remove)(?:\s+([\s\S]+))?$/.exec(line);
@@ -25,8 +29,8 @@ export function parsePost(line: string): { text: string; re?: number } {
   return { text: line };
 }
 
-export async function runHost(name: string, human: string, o: { colour?: boolean; history?: number } = {}): Promise<void> {
-  const hub = new Hub(name, human);
+export async function runHost(name: string, human: string, o: { colour?: boolean; history?: number; topic?: string } = {}): Promise<void> {
+  const hub = new Hub(name, human, process.env, o.topic);
   const info = await hub.start();
   const colour = o.colour ?? (process.stdout.isTTY && !process.env.NO_COLOR);
   const paint = (who: string, t: string) => {
@@ -40,7 +44,9 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
     const md = new MarkdownLines({ enabled: !!colour });
     const safeFrom = sanitizeForTerminal(m.from);
     const safeText = sanitizeForTerminal(m.text);
-    const reTag = m.re !== undefined ? paint("room", ` ↳ #${m.re}`) : "";
+    const parent = m.re !== undefined ? hub.messages.find((p) => p.id === m.re) : undefined;
+    const parentSnippet = parent ? ` (${sanitizeForTerminal(parent.from)}: "${sanitizeForTerminal(short(parent.text, 60))}")` : "";
+    const reTag = m.re !== undefined ? paint("room", ` ↳ #${m.re}${parentSnippet}`) : "";
     const body = safeText.split("\n").map((l) => md.line(l));
     const head = m.from === "room" ? paint("room", `· ${safeText}`) : `${paint(m.from, `${safeFrom}>`)}${reTag} ${body[0]}`;
     // On a terminal, clear the half-typed prompt line first; piped output gets plain lines.
@@ -51,6 +57,7 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
   const count = Number.isSafeInteger(requestedHistory) && requestedHistory >= 0 ? Math.min(requestedHistory, 50) : 10;
   const earlier = count ? hub.messages.slice(-count) : [];
   console.log(`room ${name} is hosted (127.0.0.1:${info.port}). Ask a session to join it: "join the room ${name}".`);
+  if (o.topic) console.log(`Topic: ${o.topic}`);
   console.log("Tag with @name; /re <id> <text> to reply; /who to see members; /pin add|list|remove for shared notes; /quit to close.");
   if (earlier.length) {
     console.log(paint("room", `· the last ${earlier.length} messages:`));
@@ -64,7 +71,7 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
       if (t === "/quit" || t === "/exit") return rl.close();
       if (t === "/who") {
         const w = hub.who();
-        console.log(w.length ? w.map((m) => `- ${sanitizeForTerminal(m.name)}${m.harness ? ` (${sanitizeForTerminal(m.harness)})` : ""}: ${m.unread} unread`).join("\n") : "nobody has joined yet");
+        console.log(w.length ? w.map((m) => `- ${sanitizeForTerminal(m.name)}${m.harness ? ` (${sanitizeForTerminal(m.harness)})` : ""}${m.waiting ? " [waiting]" : ""}: ${m.unread} unread`).join("\n") : "nobody has joined yet");
       } else if (t.startsWith("/pin")) {
         const pin = pinCommand(t);
         if (!pin) console.log("Use /pin add <text>, /pin list, or /pin remove <id>.");
@@ -132,8 +139,8 @@ export async function runAttachedHost(name: string, human: string, o: { history?
       if (t === "/quit" || t === "/exit") return rl.close();
       const run = async () => {
         if (t === "/who") {
-          const w = await callHub<{ human: string; members: Array<{ name: string; unread: number }> }>(info, "who");
-          console.log([`- ${sanitizeForTerminal(w.human)} (human)`, ...w.members.map((m) => `- ${sanitizeForTerminal(m.name)}: ${m.unread} unread`)].join("\n"));
+          const w = await callHub<{ human: string; members: Array<{ name: string; unread: number; waiting: boolean }> }>(info, "who");
+          console.log([`- ${sanitizeForTerminal(w.human)} (human)`, ...w.members.map((m) => `- ${sanitizeForTerminal(m.name)}${m.waiting ? " [waiting]" : ""}: ${m.unread} unread`)].join("\n"));
         } else if (t.startsWith("/pin")) {
           const p = pinCommand(t);
           if (p?.action === "list") {

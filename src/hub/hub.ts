@@ -25,6 +25,8 @@ export interface HubMessage {
   to: string[];
   /** Id of the message this is a reply to, when given with the `re` post param. */
   re?: number;
+  /** Populated on read (not stored): the parent's author and text for display. */
+  reSnippet?: { from: string; text: string };
 }
 
 /** A note pinned by the human, backed by an entry in the shared transcript. */
@@ -60,6 +62,8 @@ export interface HubInfo {
   /** Start identity and ownership token of the process that wrote this descriptor. */
   stamp?: string;
   ownerToken?: string;
+  /** Optional room purpose shown to sessions on join. */
+  topic?: string;
 }
 
 interface Member {
@@ -227,6 +231,7 @@ export class Hub {
   readonly pins: HubPin[] = [];
   private readonly members = new Map<string, Member>();
   private readonly waiters = new Set<() => void>();
+  private readonly activeWaiters = new Set<string>();
   private readonly listeners = new Set<(m: HubMessage) => void>();
   private server?: Server;
   private readonly dir: string;
@@ -238,6 +243,7 @@ export class Hub {
     readonly name: string,
     readonly human: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    readonly topic?: string,
   ) {
     if (!safeName(name)) throw new Error(`a room name is letters, digits, . _ -, except . or .. (got "${name}")`);
     this.dir = join(hubsDir(env), name);
@@ -254,12 +260,12 @@ export class Hub {
     return () => this.listeners.delete(f);
   }
 
-  who(): Array<{ name: string; harness?: string; unread: number }> {
-    return [...this.members.values()].map((m) => ({ name: m.name, harness: m.harness, unread: this.after(m).filter((x) => x.from !== "room").length }));
+  who(): Array<{ name: string; harness?: string; unread: number; waiting: boolean }> {
+    return [...this.members.entries()].map(([token, m]) => ({ name: m.name, harness: m.harness, unread: this.after(m).filter((x) => x.from !== "room").length, waiting: this.activeWaiters.has(token) }));
   }
 
   /** A new member, named as asked (a taken name gets a suffix). Joining sees only what is posted from now on, unless `history`. */
-  join(as: string, o: { harness?: string; history?: number } = {}): { token: string; name: string; history: HubMessage[]; pins: HubPin[] } {
+  join(as: string, o: { harness?: string; history?: number } = {}): { token: string; name: string; history: HubMessage[]; pins: HubPin[]; topic?: string } {
     const requested = o.history ?? 10;
     if (!Number.isSafeInteger(requested) || requested < 0) throw new Error("join history must be a nonnegative integer");
     const history = Math.min(requested, 50);
@@ -270,7 +276,7 @@ export class Hub {
     const token = randomBytes(12).toString("hex");
     this.system(`${name} joined${o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
     this.members.set(token, { name, harness: o.harness, cursor: this.lastId, joined: new Date().toISOString() });
-    return { token, name, history: history ? this.messages.slice(-history) : [], pins: [...this.pins] };
+    return { token, name, history: history ? this.annotated(this.messages.slice(-history)) : [], pins: [...this.pins], topic: this.topic };
   }
 
   leave(token: string): void {
@@ -285,7 +291,13 @@ export class Hub {
     if (re !== undefined && !this.messages.some((m) => m.id === re)) throw new Error(`no message #${re} to reply to`);
     const names = [...this.members.values()].map((m) => m.name).concat(this.human);
     const msg: HubMessage = { id: this.lastId + 1, from, text: text.trim(), at: new Date().toISOString(), to: tagsIn(text, names.filter((n) => n !== from)) };
-    if (re !== undefined) msg.re = re;
+    if (re !== undefined) {
+      msg.re = re;
+      if (!msg.to.length) {
+        const parent = this.messages.find((p) => p.id === re);
+        if (parent && parent.from !== from) msg.to = [parent.from];
+      }
+    }
     this.messages.push(msg);
     this.ensurePrivateDir();
     appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n", { mode: 0o600 });
@@ -328,7 +340,7 @@ export class Hub {
         ? this.messages.filter((m) => m.id < before)
         : this.messages;
     const messages = after !== undefined ? picked.slice(0, limit) : picked.slice(-limit);
-    return { messages, hasMore: picked.length > messages.length, lastId: this.lastId };
+    return { messages: this.annotated(messages), hasMore: picked.length > messages.length, lastId: this.lastId };
   }
 
   private ensurePrivateDir(): void {
@@ -364,7 +376,7 @@ export class Hub {
     const unread = this.after(m);
     const out = unread.slice(0, max);
     if (out.length) m.cursor = out.at(-1)!.id;
-    return out;
+    return this.annotated(out);
   }
 
   /** What is waiting for a member, without reading it. */
@@ -385,25 +397,38 @@ export class Hub {
   /** Until something arrives for a member (from someone else), or the time is up. */
   async wait(token: string, timeoutMs: number): Promise<HubMessage[]> {
     const m = this.member(token);
-    if (!this.after(m).some((x) => x.from !== "room")) {
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          this.waiters.delete(check);
-          resolve();
-        };
-        const check = () => {
-          if (!this.members.has(token) || this.after(m).some((x) => x.from !== "room")) done();
-        };
-        const timer = setTimeout(done, timeoutMs);
-        this.waiters.add(check);
-      });
+    this.activeWaiters.add(token);
+    try {
+      if (!this.after(m).some((x) => x.from !== "room")) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            this.waiters.delete(check);
+            resolve();
+          };
+          const check = () => {
+            if (!this.members.has(token) || this.after(m).some((x) => x.from !== "room")) done();
+          };
+          const timer = setTimeout(done, timeoutMs);
+          this.waiters.add(check);
+        });
+      }
+      return this.members.has(token) ? this.read(token) : [];
+    } finally {
+      this.activeWaiters.delete(token);
     }
-    return this.members.has(token) ? this.read(token) : [];
   }
 
   private after(m: Member): HubMessage[] {
     return this.messages.filter((x) => x.id > m.cursor && x.from !== m.name);
+  }
+
+  private annotated(messages: HubMessage[]): HubMessage[] {
+    return messages.map((m) => {
+      if (m.re === undefined) return m;
+      const parent = this.messages.find((p) => p.id === m.re);
+      return parent ? { ...m, reSnippet: { from: parent.from, text: parent.text } } : m;
+    });
   }
 
   private member(token: string): Member {
@@ -496,7 +521,7 @@ export class Hub {
       });
       const addr = this.server.address();
       const port = typeof addr === "object" && addr ? addr.port : 0;
-      this.info = { name: this.name, port, key, pid: process.pid, human: this.human, stamp: owner.stamp, ownerToken: owner.token };
+      this.info = { name: this.name, port, key, pid: process.pid, human: this.human, stamp: owner.stamp, ownerToken: owner.token, topic: this.topic };
       writeFileSync(hubFile(this.name, this.env), JSON.stringify(this.info), { mode: 0o600 });
       return this.info;
     } catch (err) {

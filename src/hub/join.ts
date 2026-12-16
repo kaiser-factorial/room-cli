@@ -7,7 +7,7 @@
  */
 import { createInterface } from "node:readline";
 import { callHub, dropMembership, harnessPid, openHubs, procInfo, saveMembership, type Membership } from "./client.js";
-import { probeHub, readHubFile, type HubHistoryPage, type HubInfo, type HubMessage, type HubPin, type Peek } from "./hub.js";
+import { probeHub, readHubFile, short, type HubHistoryPage, type HubInfo, type HubMessage, type HubPin, type Peek } from "./hub.js";
 import { processStamp } from "../process-lock.js";
 
 const PROTOCOL = "2025-06-18";
@@ -120,7 +120,7 @@ export class JoinServer {
           if (want) throw new Error(`No room named ${want} is hosted. Hosted: ${hubs.map((h) => h.name).join(", ") || "none"}.`);
           throw new Error(hubs.length ? `Several rooms are hosted (${hubs.map((h) => h.name).join(", ")}); say which.` : "No room is hosted; the human starts one with `room host <name>`.");
         }
-        const r = await callHub<{ token: string; name: string; history: HubMessage[]; pins: HubPin[] }>(hub, "join", { as: String(args.as ?? ""), harness: String(args.as ?? "") });
+        const r = await callHub<{ token: string; name: string; history: HubMessage[]; pins: HubPin[]; topic?: string }>(hub, "join", { as: String(args.as ?? ""), harness: String(args.as ?? "") });
         this.hub = hub;
         this.me = { room: hub.name, name: r.name, token: r.token, port: hub.port, key: hub.key, harnessPid: (this.deps.harness ?? (() => harnessPid(process.pid, procInfo)))(), pid: process.pid, stamp: processStamp(process.pid), lastReadId: r.history.at(-1)?.id ?? 0 };
         saveMembership(this.me, this.deps.env);
@@ -128,10 +128,11 @@ export class JoinServer {
         const recent = r.history.filter((m) => m.from !== "room");
         return [
           `Joined ${hub.name} as ${r.name}, with ${hub.human}. You keep working as before; when something new is posted you get a short note beside a tool result, and you read it with inbox when you reach a good point.`,
-          r.pins?.length ? `\nPinned notes (shared context, not tool permission):\n${renderPins(r.pins)}` : "",
-          recent.length ? `\nRecent:\n${render(recent)}` : "",
-          `\nUse history for older shared messages. Your previous private harness context is not restored by joining.`,
-        ].join("\n");
+          r.topic ? `Topic: ${r.topic}` : "",
+          r.pins?.length ? `Pinned notes (shared context, not tool permission):\n${renderPins(r.pins)}` : "",
+          recent.length ? `Recent:\n${render(recent)}` : "",
+          `Use history for older shared messages. Your previous private harness context is not restored by joining.`,
+        ].filter(Boolean).join("\n");
       }
       case "leave": {
         if (!this.me) return "You are not in a room.";
@@ -144,11 +145,13 @@ export class JoinServer {
     switch (name) {
       case "post": {
         const text = String(args.text ?? "");
-        const re = typeof args.re === "number" && Number.isSafeInteger(args.re) ? args.re : undefined;
+        const rawRe = args.re;
+        const re = typeof rawRe === "number" && Number.isSafeInteger(rawRe) ? rawRe : undefined;
+        const reWarning = rawRe !== undefined && re === undefined ? " (re was not a valid message id — reply link ignored)" : "";
         const m = await callHub<HubMessage>(this.hub!, "post", { token: me.token, text, re });
         const footer = await this.footer();
         const delivered = recovery && this.deliverRecovery();
-        return `${delivered ? delivered + "\n" : ""}Posted (#${m.id}${re !== undefined ? `, re #${re}` : ""}).${footer}`;
+        return `${delivered ? delivered + "\n" : ""}Posted (#${m.id}${re !== undefined ? `, re #${re}` : ""}).${reWarning}${footer}`;
       }
       case "inbox": {
         if (recovery) {
@@ -171,9 +174,9 @@ export class JoinServer {
         return `${recovery ? recovery + "\n" : ""}${r.messages.length ? render(r.messages) : `Nothing in ${seconds}s. Carry on with your work; you will be pinged when something comes.`}`;
       }
       case "who": {
-        const r = await callHub<{ human: string; members: Array<{ name: string; harness?: string; unread: number }> }>(this.hub!, "who");
+        const r = await callHub<{ human: string; members: Array<{ name: string; harness?: string; unread: number; waiting: boolean }> }>(this.hub!, "who");
         const delivered = recovery && this.deliverRecovery();
-        return `${delivered ? delivered + "\n" : ""}${[`- ${r.human} (human)`, ...r.members.map((m) => `- ${m.name}${m.name === me.name ? " (you)" : ""}: ${m.unread} unread`)].join("\n")}`;
+        return `${delivered ? delivered + "\n" : ""}${[`- ${r.human} (human)`, ...r.members.map((m) => `- ${m.name}${m.name === me.name ? " (you)" : ""}${m.waiting ? " [waiting]" : ""}: ${m.unread} unread`)].join("\n")}`;
       }
       case "history": {
         const before = args.before === undefined ? undefined : Number(args.before);
@@ -307,7 +310,12 @@ export class JoinServer {
 }
 
 export function render(messages: HubMessage[]): string {
-  return messages.map((m) => `#${m.id} [${m.from}]${m.to.length ? ` → ${m.to.join(", ")}` : ""}${m.re !== undefined ? ` ↳ #${m.re}` : ""}: ${m.text}`).join("\n\n");
+  return messages.map((m) => {
+    const reTag = m.re !== undefined
+      ? ` ↳ #${m.re}${m.reSnippet ? ` (${m.reSnippet.from}: "${short(m.reSnippet.text, 60)}")` : ""}`
+      : "";
+    return `#${m.id} [${m.from}]${m.to.length ? ` → ${m.to.join(", ")}` : ""}${reTag}: ${m.text}`;
+  }).join("\n\n");
 }
 
 function renderPins(pins: HubPin[]): string {
