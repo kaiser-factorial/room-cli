@@ -32,7 +32,8 @@ import { createManagedRoom, freshManagedName, managedNameExists, readManagedRoom
 import { applySecrets, hasSettings, loadLastSetup, loadSecrets, loadSettings, saveLastSetup, saveOpenRouterKey, saveSettings, type Settings } from "../src/settings.js";
 import { runAttachedHost, runHost } from "../src/hub/host.js";
 import { listVerifiedHubs, probeHub, readHubFile, readHostedTranscript } from "../src/hub/hub.js";
-import { runJoinServer } from "../src/hub/join.js";
+import { JoinServer, runJoinServer } from "../src/hub/join.js";
+import { runParticipant } from "../src/hub/participant.js";
 import { runHook } from "../src/hub/hook.js";
 import { setupAntigravity, setupClaude, setupGrok, setupMcpOnly } from "../src/hub/setup.js";
 import { Menu, type MenuContext, type MenuResult, type PastRoomSummary } from "../src/ui/menu/menu.js";
@@ -419,6 +420,17 @@ program
     const saved = withConfig(() => loadSettings());
     await runHost(name, opts.human ?? saved.human ?? "Corina", { topic: opts.topic });
   });
+
+program
+  .command("rooms")
+  .description("List live hosted rooms on this machine")
+  .action(async () => { console.log(sanitizeForTerminal(await new JoinServer().call("rooms", {}))); });
+
+program
+  .command("join [room]")
+  .description("Join a hosted room as a participant with the same operations as room mcp")
+  .option("--as <name>", "participant name", "terminal")
+  .action((room: string | undefined, opts: { as: string }) => runParticipant(room, opts.as));
 
 program
   .command("mcp")

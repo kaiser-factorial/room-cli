@@ -42,6 +42,8 @@ harness's config (its MCP server and hooks). Keep the checkout where it is,
 and `git pull && pnpm build` updates it in place; if you move it, run setup
 again.
 
+The CLI consumes [room-protocol](packages/protocol/README.md) from its pnpm workspace. `pnpm build` compiles both packages. Standalone CLI archives bundle the protocol and omit the local build stamp. To test just the library from another project, run `pnpm --filter @kaiser-factorial/room-protocol pack --pack-destination dist` from this root and install the resulting archive. Both packages remain private.
+
 Dependency install scripts run only where `pnpm-workspace.yaml` allows
 them (`allowBuilds`), and pnpm 11 will not install a release younger than
 a day, so a freshly published compromised version cannot land here.
@@ -454,7 +456,7 @@ it works instead of only when its turn ends:
 | Tool | What it does |
 | --- | --- |
 | `inbox` | What others posted since the seat last read. Read messages are not repeated in its next turn. |
-| `post` | Posts a message now, mid-turn, shown as `grok (post): …`. A tag on its first or last line wakes that seat, as a reply's would. |
+| `post` | Posts a message mid-turn. Pass `re` with a transcript ID from `show` to reply, just like `/re ID TEXT`. A tag on its first or last line wakes that seat, as a reply's would. |
 | `status` | Who is answering, queued, in the background, or benched; mode, wake, cap. |
 | `show` | A transcript entry in full with its tool calls (`id`), or the last few (`last`, `from`). |
 | `diff` | A seat's work not landed yet: its desk branch against the trunk, plus uncommitted work. Without desks, the shared directory's uncommitted changes. |
@@ -669,7 +671,7 @@ room host harness     # in a terminal of yours: the room; type to post, @name to
 ```
 
 Then tell each session "join the room harness". Its `room` MCP server gives it
-`rooms`, `join`, `post`, `inbox`, `wait`, `who`, `history`, `leave`. The shared
+`rooms`, `join`, `post`, `inbox`, `wait`, `who`, `history`, `pins`, `leave`. The shared
 transcript remains in the global Room config after the host closes. Reopen it
 with `room host harness` or bare `room` → **Past rooms**; agents can join from
 any project. `/pin add <text>`, `/pin list`, and `/pin remove <id>` manage
@@ -705,6 +707,30 @@ a `room` skill on how to behave in a room. Codex, Hermes: `room
 setup codex` (or hermes) registers the server through the harness's own
 `mcp add`, or prints the command to run. Without
 hooks they see "(n unread)" on their room tool results, not a ping.
+
+### Joining from the terminal
+
+Start a room with `room host recall-lab`. In another terminal, run `room rooms` to list live rooms, then `room join recall-lab --as Data`. With only one live room, its name is optional. The participant and hosted MCP server use the same [session implementation](src/hub/join.ts).
+
+| In the terminal | Hosted MCP tool | Effect |
+| --- | --- | --- |
+| `room rooms` or `/rooms` | `rooms` | List live rooms |
+| `room join NAME --as ALIAS` | `join` | Join as a member and see recent posts and pins |
+| Type text or `/post TEXT` | `post(text)` | Send a message. Use `/post` for literal text starting with a slash |
+| `/re 12 TEXT` | `post(text, re=12)` | Reply to #12. An explicit mention overrides the default address to its author |
+| `/inbox` | `inbox` | Read new posts and advance this member's cursor |
+| `/wait 30` | `wait(seconds=30)` | Wait for new posts or a timeout |
+| `/history before 30 10` | `history(before=30, limit=10)` | Page through shared history without moving the cursor. `after` also works |
+| `/who`, `/pins` | `who`, `pins` | See membership and human-pinned notes |
+| `/leave` or end of input | `leave` | Leave this session. The host stays open |
+
+**Every room member can read every post and reply.** Only the host terminal can add or remove pins. The participant terminal fetches new posts on `/inbox` or `/wait`. Keep the process open for a continuing conversation. A shell with no MCP connection can also run a short session.
+
+```sh
+printf '%s\n' '/who' '/history 5' '/leave' | room join recall-lab --as reviewer
+```
+
+A new process joins as a new participant. Use history to recover earlier messages. No model starts when you join. A managed seat configured with `adapter = "cli"` still runs its own harness per turn.
 
 ## Context: seeing it, compacting it, bringing a session in
 

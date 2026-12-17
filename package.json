@@ -14,20 +14,22 @@
   "files": [
     "dist/bin",
     "dist/src",
-    "dist/build.json",
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && node scripts/stamp.mjs",
+    "build:protocol": "tsc -p packages/protocol",
+    "build": "pnpm run build:protocol && tsc -p tsconfig.build.json && node scripts/stamp.mjs",
     "prepack": "pnpm run build",
-    "dev": "tsx bin/room.ts",
-    "test": "vitest run",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "dev": "pnpm run build:protocol && tsx bin/room.ts",
+    "test": "pnpm run build:protocol && vitest run",
+    "typecheck": "pnpm run build:protocol && tsc -p tsconfig.json --noEmit"
   },
+  "bundleDependencies": ["@kaiser-factorial/room-protocol"],
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "^0.81.2",
     "@agentclientprotocol/codex-acp": "^1.13.1",
     "@agentclientprotocol/sdk": "^1.5.0",
+    "@kaiser-factorial/room-protocol": "workspace:*",
     "commander": "^14.0.0",
     "ink": "^7.1.1",
     "ink-text-input": "^6.0.0",

@@ -3,10 +3,12 @@
  * post, as markdown, and posts what the human types. Members are sessions
  * that joined through `room mcp`; nothing here starts or stops them.
  */
+import { parsePost, resolveReply } from "@kaiser-factorial/room-protocol";
 import { createInterface } from "node:readline";
 import { HARNESS_COLOURS } from "../ui/colours.js";
 import { MarkdownLines } from "../ui/markdown.js";
 import { sanitizeForTerminal } from "../ui/repl.js";
+import { historyArgs } from "./participant.js";
 import { callHub } from "./client.js";
 import { probeHub, Hub, readHubFile, short, type HubHistoryPage, type HubMessage, type HubPin } from "./hub.js";
 
@@ -22,12 +24,7 @@ function pinCommand(line: string): { action: "add" | "list" | "remove"; value?: 
   return m ? { action: m[1] as "add" | "list" | "remove", value: m[2]?.trim() } : undefined;
 }
 
-/** Parse `/re <N> <text>` → { re: N, text } or just { text } when no /re prefix. */
-export function parsePost(line: string): { text: string; re?: number } {
-  const m = /^\/re\s+(\d+)\s+([\s\S]+)$/.exec(line);
-  if (m) return { text: m[2].trim(), re: Number(m[1]) };
-  return { text: line };
-}
+export { parsePost } from "@kaiser-factorial/room-protocol";
 
 export async function runHost(name: string, human: string, o: { colour?: boolean; history?: number; topic?: string } = {}): Promise<void> {
   const hub = new Hub(name, human, process.env, o.topic);
@@ -44,26 +41,26 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
     const md = new MarkdownLines({ enabled: !!colour });
     const safeFrom = sanitizeForTerminal(m.from);
     const safeText = sanitizeForTerminal(m.text);
-    const parent = m.re !== undefined ? hub.messages.find((p) => p.id === m.re) : undefined;
+    const parent = m.re !== undefined ? resolveReply(m.re, id => hub.messages.find(p => p.id === id)) : undefined;
     const parentSnippet = parent ? ` (${sanitizeForTerminal(parent.from)}: "${sanitizeForTerminal(short(parent.text, 60))}")` : "";
     const reTag = m.re !== undefined ? paint("room", ` ↳ #${m.re}${parentSnippet}`) : "";
     const body = safeText.split("\n").map((l) => md.line(l));
-    const head = m.from === "room" ? paint("room", `· ${safeText}`) : `${paint(m.from, `${safeFrom}>`)}${reTag} ${body[0]}`;
+    const head = m.from === "room" ? paint("room", `· ${safeText}`) : `#${m.id} ${paint(m.from, `${safeFrom}>`)}${reTag} ${body[0]}`;
     // On a terminal, clear the half-typed prompt line first; piped output gets plain lines.
     process.stdout.write(`${process.stdout.isTTY ? "\r\u001b[K" : ""}${head}\n${m.from === "room" ? "" : body.slice(1).map((l) => `  ${l}\n`).join("")}`);
     if (process.stdout.isTTY) rl.prompt(true);
   };
   const requestedHistory = o.history ?? 10;
   const count = Number.isSafeInteger(requestedHistory) && requestedHistory >= 0 ? Math.min(requestedHistory, 50) : 10;
-  const earlier = count ? hub.messages.slice(-count) : [];
+  const earlier = count ? hub.history({ limit: count }).messages : [];
   console.log(`room ${name} is hosted (127.0.0.1:${info.port}). Ask a session to join it: "join the room ${name}".`);
   if (o.topic) console.log(`Topic: ${o.topic}`);
-  console.log("Tag with @name; /re <id> <text> to reply; /who to see members; /pin add|list|remove for shared notes; /quit to close.");
+  console.log("Tag with @name; /re <id> <text> to reply; /history for earlier messages; /who to see members; /pin add|list|remove for shared notes; /quit to close.");
   if (earlier.length) {
     console.log(paint("room", `· the last ${earlier.length} messages:`));
-    for (const m of earlier) (m.from === human ? console.log(`${paint(human, `${sanitizeForTerminal(human)}>`)} ${sanitizeForTerminal(m.text)}`) : show(m));
+    for (const m of earlier) (m.from === human ? console.log(messageLine(m)) : show(m));
   }
-  hub.onMessage(show);
+  const unsubscribe = hub.onMessage(show);
   if (process.stdout.isTTY) rl.prompt();
   await new Promise<void>((resolve) => {
     rl.on("line", (line) => {
@@ -72,6 +69,9 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
       if (t === "/who") {
         const w = hub.who();
         console.log(w.length ? w.map((m) => `- ${sanitizeForTerminal(m.name)}${m.harness ? ` (${sanitizeForTerminal(m.harness)})` : ""}${m.waiting ? " [waiting]" : ""}: ${m.unread} unread`).join("\n") : "nobody has joined yet");
+      } else if (t.startsWith("/history")) {
+        try { console.log(hub.history(historyArgs(t)).messages.map(messageLine).join("\n") || "No entries in that range."); }
+        catch (err) { console.log(sanitizeForTerminal((err as Error).message)); }
       } else if (t.startsWith("/pin")) {
         const pin = pinCommand(t);
         if (!pin) console.log("Use /pin add <text>, /pin list, or /pin remove <id>.");
@@ -85,16 +85,27 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
         }
       } else if (t) {
         const { text, re } = parsePost(t);
-        try { hub.post(human, text, re); }
+        if (/^\/re(?:\s|$)/.test(t) && re === undefined) {
+          console.log("Use /re ID TEXT");
+          if (process.stdout.isTTY) rl.prompt();
+          return;
+        }
+        try { console.log(`Posted (#${hub.post(human, text, re).id}).`); }
         catch (err) { console.log(sanitizeForTerminal((err as Error).message)); }
       }
       if (process.stdout.isTTY) rl.prompt();
     });
-    rl.on("close", resolve);
-    process.once("SIGTERM", () => rl.close());
+    const close = () => rl.close();
+    process.once("SIGTERM", close);
+    rl.once("close", () => {
+      // The closing entry must not try to prompt a terminal that has already closed.
+      unsubscribe();
+      process.off("SIGTERM", close);
+      resolve();
+    });
   });
-  hub.post("room", `${human} closed the room.`);
-  await hub.stop();
+  try { hub.post("room", `${human} closed the room.`); }
+  finally { await hub.stop(); }
   console.log(`Reopen shared room with: room host ${name}`);
 }
 
@@ -112,16 +123,18 @@ export async function runAttachedHost(name: string, human: string, o: { history?
     throw err;
   }
   let seen = first.lastId;
-  console.log(`Attached to shared room ${name} as ${sanitizeForTerminal(joined.name)}. The host human is ${sanitizeForTerminal(info.human)}. Tag with @name; /re <id> <text> to reply; /who, /pin list, /quit to leave this view.`);
+  console.log(`Attached to shared room ${name} as ${sanitizeForTerminal(joined.name)}. The host human is ${sanitizeForTerminal(info.human)}. Tag with @name; /re <id> <text> to reply; /history, /who, /pin list, /quit to leave this view.`);
   if (first.messages.length) console.log(first.messages.map(messageLine).join("\n\n"));
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
+  let closed = false;
+  rl.once("close", () => { closed = true; });
   let polling = false;
   const poll = async () => {
     if (polling) return;
     polling = true;
     try {
       const r = await callHub<HubHistoryPage>(info, "history", { after: seen, limit: 50 }, 1500);
-      if (r.messages.length) {
+      if (!closed && r.messages.length) {
         seen = r.messages.at(-1)!.id;
         for (const m of r.messages) console.log(messageLine(m));
         if (process.stdout.isTTY) rl.prompt(true);
@@ -141,6 +154,9 @@ export async function runAttachedHost(name: string, human: string, o: { history?
         if (t === "/who") {
           const w = await callHub<{ human: string; members: Array<{ name: string; unread: number; waiting: boolean }> }>(info, "who");
           console.log([`- ${sanitizeForTerminal(w.human)} (human)`, ...w.members.map((m) => `- ${sanitizeForTerminal(m.name)}${m.waiting ? " [waiting]" : ""}: ${m.unread} unread`)].join("\n"));
+        } else if (t.startsWith("/history")) {
+          const page = await callHub<HubHistoryPage>(info, "history", historyArgs(t));
+          console.log(page.messages.map(messageLine).join("\n") || "No entries in that range.");
         } else if (t.startsWith("/pin")) {
           const p = pinCommand(t);
           if (p?.action === "list") {
@@ -149,10 +165,11 @@ export async function runAttachedHost(name: string, human: string, o: { history?
           } else console.log("Only the original host terminal can add or remove pinned notes. Use /pin list here.");
         } else if (t) {
           const { text, re } = parsePost(t);
+          if (/^\/re(?:\s|$)/.test(t) && re === undefined) throw new Error("Use /re ID TEXT");
           await callHub(info, "post", { token: joined.token, text, re });
         }
       };
-      void run().catch((err) => console.log(sanitizeForTerminal((err as Error).message))).finally(() => { if (process.stdout.isTTY) rl.prompt(); });
+      void run().catch((err) => console.log(sanitizeForTerminal((err as Error).message))).finally(() => { if (!closed && process.stdout.isTTY) rl.prompt(); });
     });
     rl.once("close", resolve);
     process.once("SIGTERM", () => rl.close());

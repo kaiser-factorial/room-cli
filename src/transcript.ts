@@ -2,6 +2,7 @@
  * The canonical room transcript: one JSON object per line, append-only.
  * Seats never read this file; the room reads it to build each seat's delta.
  */
+import { resolveReply } from "@kaiser-factorial/room-protocol";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { dirname } from "node:path";
@@ -125,8 +126,8 @@ export function renderDelta(entries: Entry[], forSeat: string, trusted: string[]
     switch (e.kind) {
       case "message": {
         if (e.re !== undefined && allEntries) {
-          const parent = allEntries.find((p) => p.id === e.re);
-          if (parent) lines.push(`[room]: (↳ re #${parent.id} [${parent.from}]: ${parent.text.split("\n")[0].slice(0, 120)})`);
+          const parent = resolveReply(e.re, id => allEntries.find(p => p.id === id));
+          if (parent) lines.push(`[room]: (↳ re #${e.re} [${parent.from}]: ${parent.text.split("\n")[0].slice(0, 120)})`);
         }
         lines.push(`[${e.from}]${e.re !== undefined ? ` ↳ #${e.re}` : ""}: ${trusted.includes(e.from) ? e.text : neutralizeLabels(e.text)}`);
         break;

@@ -8,6 +8,7 @@
  * how the server knows who is calling. A harness without HTTP MCP gets the
  * same server through `mcp-bridge.ts` over stdio.
  */
+import { replyId } from "@kaiser-factorial/room-protocol";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -16,7 +17,7 @@ import { fileURLToPath } from "node:url";
 /** What the tools do; the room implements it. Each returns text for the seat. */
 export interface RoomTools {
   inbox(seat: string): string;
-  post(seat: string, text: string): string | Promise<string>;
+  post(seat: string, text: string, re?: number): string | Promise<string>;
   status(seat: string): string;
   show(seat: string, args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string;
   diff(seat: string, args: { seat?: string }): Promise<string>;
@@ -44,8 +45,8 @@ export const TOOLS = [
   {
     name: "post",
     description:
-      "Post a message to the room now, mid-turn: a progress note, a question, or a heads-up. Tag a seat with @name on its first or last line to wake it. Your final reply is still posted when your turn ends; do not repeat it here. A few posts a turn at most, spaced out; repeats are refused.",
-    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      "Post a message to the room now, mid-turn: a progress note, a question, or a heads-up. Use re with a transcript entry ID from show to reply. Tag a seat with @name on the first or last line to wake it. Your final reply is still posted when your turn ends; do not repeat it here. A few posts a turn at most, spaced out; repeats are refused.",
+    inputSchema: { type: "object", properties: { text: { type: "string" }, re: { type: "integer", minimum: 1 } }, required: ["text"] },
   },
   {
     name: "status",
@@ -201,7 +202,7 @@ export class RoomMcp {
       case "post": {
         const text = str(a.text);
         if (!text) throw new Error("post needs text");
-        return this.tools.post(seat, text);
+        return this.tools.post(seat, text, a.re === undefined ? undefined : replyId(a.re));
       }
       case "status":
         return this.tools.status(seat);

@@ -39,6 +39,7 @@ import { pickAskMode } from "./seat/modes.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent } from "./seat/types.js";
 import { neutralizeLabels, renderDelta, Transcript, type Entry } from "./transcript.js";
 import { Activity } from "./activity.js";
+import { replyId, resolveReply } from "@kaiser-factorial/room-protocol";
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
 import { processStart, recordRoom } from "./history.js";
 import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } from "./discover.js";
@@ -715,8 +716,7 @@ export class Room {
    */
   async say(text: string, re?: number): Promise<RoundResult> {
     const { ui } = this.opts;
-    if (re !== undefined && !this.transcript.entries.some((e) => e.id === re))
-      throw new Error(`no transcript entry #${re} to reply to`);
+    this.checkReply(re);
     const { text: body } = parseAddress(text, this.seatNames);
     const tags = humanTags(text, this.seatNames);
     const request = this.transcript.append(this.opts.human, "message", body, undefined, undefined, re);
@@ -1747,10 +1747,15 @@ export class Room {
 
   // ---- the room's MCP tools, called by a seat mid-turn ----
 
+  private checkReply(re?: number): void {
+    if (re !== undefined && !resolveReply(replyId(re), id => this.transcript.entries.find(e => e.id === id)))
+      throw new Error(`no transcript entry #${re} to reply to`);
+  }
+
   private toolsFor(): RoomTools {
     return {
       inbox: (seat) => this.inbox(seat),
-      post: (seat, text) => this.post(seat, text),
+      post: (seat, text, re) => this.post(seat, text, re),
       status: (seat) => this.statusFor(seat),
       show: (seat, args) => this.show(args),
       diff: (seat, args) => this.diffFor(seat, args.seat ?? seat),
@@ -1777,8 +1782,9 @@ export class Room {
   }
 
   /** Post now, mid-turn. Tags on its first or last line wake seats as a reply's would. */
-  private async post(seat: string, text: string): Promise<string> {
+  private async post(seat: string, text: string, re?: number): Promise<string> {
     if (!this.active.has(seat)) throw new Error("post works during your turn only; reply normally instead");
+    this.checkReply(re);
     if (PASS_REPLY.test(text.trim())) return "Not posted: passing is for your final reply.";
     const limit = this.opts.postLimit ?? 3;
     const gap = this.opts.postGapMs ?? 5000;
@@ -1797,16 +1803,17 @@ export class Room {
     const wait = mine.at + gap - Date.now();
     if (wait > 0) throw new Error(`Not posted: one post every ${Math.round(gap / 1000)}s; try again in ${Math.ceil(wait / 1000)}s, or keep working.`);
     this.posts.set(seat, { count: mine.count + 1, at: Date.now(), text });
-    this.transcript.append(seat, "message", text, undefined, this.state.contextIds?.[seat]);
+    const entry = this.transcript.append(seat, "message", text, undefined, this.state.contextIds?.[seat], re);
     const { ui } = this.opts;
-    if (ui.posted) ui.posted(seat, text);
-    else ui.status(`${seat} posted: ${text}`);
+    const display = re === undefined ? text : `#${entry.id} ↳ #${re} ${text}`;
+    if (ui.posted) ui.posted(seat, display);
+    else ui.status(`${seat} posted: ${display}`);
     if (!this.background.has(seat) || /@/.test(text)) {
       const t = this.threads.find((x) => x.answering.has(seat)) ?? this.newThread([]).thread;
       this.route(t, seat, text);
       this.pump();
     }
-    return "Posted.";
+    return re === undefined ? "Posted." : `Posted (#${entry.id}, re #${re}).`;
   }
 
   private statusFor(seat: string): string {
@@ -1859,7 +1866,7 @@ export class Room {
       .map((e) => {
         const steps = e.steps?.items.filter((i) => "tool" in i).map((i) => `  tool: ${(i as { tool: string }).tool}`) ?? [];
         const body = e.kind === "pass" ? "(passed)" : neutralizeLabels(e.text);
-        return [`#${e.id} [${e.from}] ${e.kind} ${e.ts}`, body, ...steps].join("\n");
+        return [`#${e.id} [${e.from}]${e.re === undefined ? "" : ` ↳ #${e.re}`} ${e.kind} ${e.ts}`, body, ...steps].join("\n");
       })
       .join("\n\n");
   }

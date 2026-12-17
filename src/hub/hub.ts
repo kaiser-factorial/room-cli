@@ -16,18 +16,8 @@ import { join } from "node:path";
 import { acquireProcessClaim, activeProcessClaim, processOwnerStatus, processStamp, type ProcessClaimRelease } from "../process-lock.js";
 import { configDir } from "../settings.js";
 
-export interface HubMessage {
-  id: number;
-  from: string;
-  text: string;
-  at: string;
-  /** Members tagged (@name), or ["all"]; empty when untagged. */
-  to: string[];
-  /** Id of the message this is a reply to, when given with the `re` post param. */
-  re?: number;
-  /** Populated on read (not stored): the parent's author and text for display. */
-  reSnippet?: { from: string; text: string };
-}
+import { addressedTo, createMessage, readMessage, replyId, resolveReply, type HubMessage } from "@kaiser-factorial/room-protocol";
+export { addressedTo, tagsIn, type HubMessage } from "@kaiser-factorial/room-protocol";
 
 /** A note pinned by the human, backed by an entry in the shared transcript. */
 export interface HubPin {
@@ -94,7 +84,6 @@ const ownerFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), n
 const reclaimFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "owner.reclaim.json");
 const MAX_PINS = 20;
 const MAX_PIN_CHARS = 500;
-const MAX_POST_CHARS = 4000;
 
 interface Owner { pid: number; stamp?: string; token: string; lockKind?: "sqlite" }
 
@@ -195,8 +184,8 @@ export function readHostedTranscript(name: string, env: NodeJS.ProcessEnv = proc
   for (const line of readFileSync(log, "utf8").split("\n")) {
     if (!line.trim()) continue;
     try {
-      const m = JSON.parse(line) as HubMessage;
-      if (Number.isSafeInteger(m.id) && typeof m.from === "string" && typeof m.text === "string" && Array.isArray(m.to)) out.push(m);
+      const m = readMessage(JSON.parse(line));
+      if (m) out.push(m);
     } catch { /* a torn last line */ }
   }
   return out;
@@ -217,13 +206,6 @@ export function readHostedPins(name: string, env: NodeJS.ProcessEnv = process.en
       .slice(-MAX_PINS)
       .map((p) => ({ id: p.id, text: p.text, at: p.at, author: typeof p.author === "string" && p.author ? p.author : authors.get(p.id) ?? savedHuman ?? "human" }));
   } catch { return []; }
-}
-
-/** Who a message tags: `@name` anywhere outside code, among the names given. */
-export function tagsIn(text: string, names: string[]): string[] {
-  const plain = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
-  if (/(?:^|[^\w@])@all\b/i.test(plain)) return ["all"];
-  return names.filter((n) => new RegExp(`(?:^|[^\\w@])@${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(plain));
 }
 
 export class Hub {
@@ -287,17 +269,9 @@ export class Hub {
 
   post(from: string, text: string, re?: number): HubMessage {
     this.assertOwned();
-    if (text.trim().length > MAX_POST_CHARS) throw new Error(`a room post is limited to ${MAX_POST_CHARS} characters`);
-    if (re !== undefined && !this.messages.some((m) => m.id === re)) throw new Error(`no message #${re} to reply to`);
     const names = [...this.members.values()].map((m) => m.name).concat(this.human);
-    const msg: HubMessage = { id: this.lastId + 1, from, text: text.trim(), at: new Date().toISOString(), to: tagsIn(text, names.filter((n) => n !== from)) };
-    if (re !== undefined) {
-      msg.re = re;
-      if (!msg.to.length) {
-        const parent = this.messages.find((p) => p.id === re);
-        if (parent && parent.from !== from) msg.to = [parent.from];
-      }
-    }
+    const msg = createMessage({ id: this.lastId + 1, from, text, at: new Date().toISOString(), re },
+      names, (id) => this.messages.find(m => m.id === id));
     this.messages.push(msg);
     this.ensurePrivateDir();
     appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n", { mode: 0o600 });
@@ -426,8 +400,8 @@ export class Hub {
   private annotated(messages: HubMessage[]): HubMessage[] {
     return messages.map((m) => {
       if (m.re === undefined) return m;
-      const parent = this.messages.find((p) => p.id === m.re);
-      return parent ? { ...m, reSnippet: { from: parent.from, text: parent.text } } : m;
+      const reSnippet = resolveReply(m.re, id => this.messages.find(p => p.id === id));
+      return reSnippet ? { ...m, reSnippet } : m;
     });
   }
 
@@ -564,8 +538,8 @@ export class Hub {
         case "join":
           return send(res, 200, this.join(String(body.as ?? ""), { harness: body.harness ? String(body.harness) : undefined, history: Number(body.history ?? 10) }));
         case "post": {
-          const re = body.re !== undefined ? Number(body.re) : undefined;
-          return send(res, 200, this.postAs(token, String(body.text ?? ""), Number.isSafeInteger(re) ? re : undefined));
+          const re = body.re === undefined ? undefined : replyId(body.re);
+          return send(res, 200, this.postAs(token, String(body.text ?? ""), re));
         }
         case "read":
           return send(res, 200, { messages: this.read(token) });
@@ -589,10 +563,6 @@ export class Hub {
       return send(res, 409, { error: (err as Error).message });
     }
   }
-}
-
-export function addressedTo(m: HubMessage, name: string): boolean {
-  return m.to.includes("all") || m.to.some((t) => t.toLowerCase() === name.toLowerCase());
 }
 
 export function short(text: string, n: number): string {

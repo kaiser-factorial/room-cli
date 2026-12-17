@@ -189,6 +189,30 @@ describe("room MCP tools", () => {
     await room.stop();
   });
 
+  it("accepts a managed MCP reply to a human entry and shows the same link in history", async () => {
+    let history = "", bad = "", orphan = "";
+    const { room, ui } = await openRoom({
+      a: [async (_prompt, call) => {
+        const question = await call("show", { last: 1 });
+        const re = Number(/^#(\d+)/.exec(question)?.[1]);
+        bad = await call("post", { text: "bad", re: "1" });
+        orphan = await call("post", { text: "lost", re: 99999 });
+        await call("post", { text: "answer", re });
+        history = await call("show", { last: 1 });
+        return "done";
+      }],
+    });
+    try {
+      await room.say("@a question");
+      const first = room.transcript.entries.find(e => e.text === "question")!;
+      expect(bad).toContain("positive integer");
+      expect(orphan).toContain("no transcript entry");
+      expect(history).toContain(`[a] ↳ #${first.id}`);
+      expect(ui.posts[0]).toContain(`↳ #${first.id} answer`);
+      expect(room.transcript.entries.find(e => e.text === "answer")?.re).toBe(first.id);
+    } finally { await room.stop(); }
+  });
+
   it("post puts a message in the room now, and its tag wakes a seat", async () => {
     const { room, ui } = await openRoom({
       a: [async (_p, call) => `${await call("post", { text: "halfway there\n@b can you check the parser?" })} done`],

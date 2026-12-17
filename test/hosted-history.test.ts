@@ -19,7 +19,7 @@ function env(): NodeJS.ProcessEnv {
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-async function terminal(mode: "host" | "attach", name: string, human: string, e: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
+async function terminal(mode: "host" | "host-tty" | "attach", name: string, human: string, e: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
   const child = spawn(join(process.cwd(), "node_modules", ".bin", "tsx"), [join(process.cwd(), "test", "fixtures", "hosted-terminal.ts"), mode, name, human], { cwd: process.cwd(), env: e, stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
@@ -343,6 +343,14 @@ describe("saved hosted history", () => {
     expect(closed.stdout).toContain("unsafe display control");
     expect(closed.stdout).not.toContain("\u001b[2J");
   }, 30_000);
+
+  it("closes a terminal host without prompting again for its own closing entry", async () => {
+    const e = env();
+    const result = await terminal("host-tty", "ttyquit", "Owner", e);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Reopen shared room");
+    expect(readHostedTranscript("ttyquit", e).at(-1)?.text).toBe("Owner closed the room.");
+  });
 
   it("stores reply threading (re) on posts and renders them in inbox and history", async () => {
     const e = env();

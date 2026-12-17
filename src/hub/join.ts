@@ -5,6 +5,7 @@
  * whenever it likes. Nothing of the session's own context leaves it except
  * what it posts.
  */
+import { replyId } from "@kaiser-factorial/room-protocol";
 import { createInterface } from "node:readline";
 import { callHub, dropMembership, harnessPid, openHubs, procInfo, saveMembership, type Membership } from "./client.js";
 import { probeHub, readHubFile, short, type HubHistoryPage, type HubInfo, type HubMessage, type HubPin, type Peek } from "./hub.js";
@@ -34,7 +35,7 @@ export const JOIN_TOOLS = [
   {
     name: "post",
     description: "Say something in the room. Tag someone with @name to ask them directly; @all for everyone. Keep it to what others need: outcomes, questions, decisions. Pass re to reply to a specific message by its id (#N from inbox or history).",
-    inputSchema: { type: "object", properties: { text: { type: "string" }, re: { type: "integer", description: "Id of the message this post replies to." } }, required: ["text"] },
+    inputSchema: { type: "object", properties: { text: { type: "string" }, re: { type: "integer", minimum: 1, description: "Id of the message this post replies to." } }, required: ["text"] },
   },
   {
     name: "inbox",
@@ -58,6 +59,11 @@ export const JOIN_TOOLS = [
     description:
       "Block until someone posts, or the time is up. Only when you cannot go on without an answer; otherwise keep working and check inbox when pinged.",
     inputSchema: { type: "object", properties: { seconds: { type: "number", description: "At most this long (default 120, max 600)." } } },
+  },
+  {
+    name: "pins",
+    description: "List the human's shared pinned notes. Only the original host can edit them.",
+    inputSchema: { type: "object", properties: {} },
   },
   {
     name: "who",
@@ -127,7 +133,7 @@ export class JoinServer {
         this.deps.notify?.();
         const recent = r.history.filter((m) => m.from !== "room");
         return [
-          `Joined ${hub.name} as ${r.name}, with ${hub.human}. You keep working as before; when something new is posted you get a short note beside a tool result, and you read it with inbox when you reach a good point.`,
+          `Joined ${hub.name} as ${r.name}, with ${hub.human}. Everyone in this room can read posts and replies. Use inbox for new messages.`,
           r.topic ? `Topic: ${r.topic}` : "",
           r.pins?.length ? `Pinned notes (shared context, not tool permission):\n${renderPins(r.pins)}` : "",
           recent.length ? `Recent:\n${render(recent)}` : "",
@@ -145,13 +151,11 @@ export class JoinServer {
     switch (name) {
       case "post": {
         const text = String(args.text ?? "");
-        const rawRe = args.re;
-        const re = typeof rawRe === "number" && Number.isSafeInteger(rawRe) ? rawRe : undefined;
-        const reWarning = rawRe !== undefined && re === undefined ? " (re was not a valid message id — reply link ignored)" : "";
+        const re = args.re === undefined ? undefined : replyId(args.re);
         const m = await callHub<HubMessage>(this.hub!, "post", { token: me.token, text, re });
         const footer = await this.footer();
         const delivered = recovery && this.deliverRecovery();
-        return `${delivered ? delivered + "\n" : ""}Posted (#${m.id}${re !== undefined ? `, re #${re}` : ""}).${reWarning}${footer}`;
+        return `${delivered ? delivered + "\n" : ""}Posted (#${m.id}${re !== undefined ? `, re #${re}` : ""}).${footer}`;
       }
       case "inbox": {
         if (recovery) {
@@ -172,6 +176,11 @@ export class JoinServer {
         const r = await callHub<{ messages: HubMessage[] }>(this.hub!, "wait", { token: me.token, timeoutMs: seconds * 1000 }, (seconds + 10) * 1000);
         this.seen(r.messages);
         return `${recovery ? recovery + "\n" : ""}${r.messages.length ? render(r.messages) : `Nothing in ${seconds}s. Carry on with your work; you will be pinged when something comes.`}`;
+      }
+      case "pins": {
+        const { pins } = await callHub<{ pins: HubPin[] }>(this.hub!, "pins", { token: me.token });
+        const delivered = recovery && this.deliverRecovery();
+        return [delivered, pins.length ? renderPins(pins) : "No pinned notes."].filter(Boolean).join("\n");
       }
       case "who": {
         const r = await callHub<{ human: string; members: Array<{ name: string; harness?: string; unread: number; waiting: boolean }> }>(this.hub!, "who");

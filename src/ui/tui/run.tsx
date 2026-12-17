@@ -3,6 +3,7 @@
  * into the room, one at a time in the order typed (the input stays open
  * while seats work). Ctrl+C cancels the running round; a second one quits.
  */
+import { parsePost } from "@kaiser-factorial/room-protocol";
 import { render } from "ink";
 import { runCommand, splitLeadingCommand } from "../../commands.js";
 import type { HumanChoice } from "../../permissions.js";
@@ -49,12 +50,6 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
   let chain: Promise<unknown> = ready.catch((err) => store.status(`could not start: ${(err as Error).message}`));
   let lastInterrupt = 0;
 
-  const parseRe = (text: string): { message: string; re?: number } => {
-    const m = /^\/re\s+(\d+)\s+([\s\S]+)$/.exec(text);
-    if (m) return { message: m[2].trim(), re: Number(m[1]) };
-    return { message: text };
-  };
-
   const handle = async (raw: string): Promise<void> => {
     const text = raw.trim();
     const [cmd, arg] = text.split(/\s+/);
@@ -74,7 +69,7 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
       store.info(HELP.split("\n"));
       sendPrefixedMessage();
     } else if (cmd === "/re") {
-      const { message, re } = parseRe(text);
+      const { text: message, re } = parsePost(text);
       if (re === undefined) {
         store.status("usage: /re <id> <message>  — reply to entry #id");
       } else {
@@ -108,7 +103,7 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
       store.human(human, trimmed);
     } else if (trimmed.startsWith("/re ")) {
       // /re N message: echo with reply annotation so the transcript shows ↳ #N.
-      const { message, re } = parseRe(trimmed);
+      const { text: message, re } = parsePost(trimmed);
       if (re !== undefined) store.human(human, message, re);
     }
     chain = chain.then(() => handle(text)).catch((err) => store.status(`error: ${(err as Error).message}`));
