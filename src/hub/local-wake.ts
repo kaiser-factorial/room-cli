@@ -3,7 +3,7 @@
 import { acquireProcessClaim } from "../process-lock.js";
 import { callHub, membersDir, memberships } from "./client.js";
 import { codexQueue } from "./codex-queue.js";
-import type { RosterEntry } from "./coordination.js";
+import type { RosterEntry } from "../coordination/model.js";
 import { readHubFile } from "./hub.js";
 import { watchWakes } from "./wake-adapters.js";
 

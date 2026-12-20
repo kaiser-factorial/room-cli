@@ -8,10 +8,12 @@
 import { replyId } from "@kaiser-factorial/room-protocol";
 import { createInterface } from "node:readline";
 import { callHub, connectionInfo, prepareMembership, recordConnection, dropMembership, harnessPid, openHubs, procInfo, saveMembership, type Membership } from "./client.js";
-import { probeHub, readHubFile, short, type Batch, type JoinReply, type HubHistoryPage, type HubInfo, type HubMessage, type HubPin, type Peek } from "./hub.js";
-import { rosterLine, type RosterEntry } from "./coordination.js";
+import { probeHub, readHubFile, type Batch, type JoinReply, type HubHistoryPage, type HubInfo, type HubMessage, type HubPin, type Peek } from "./hub.js";
+import { rosterLine, type RosterEntry } from "../coordination/model.js";
 import { processStamp } from "../process-lock.js";
 import { bindWake, watchWakes, type ChannelNotification, type WakeBinding } from "./wake-adapters.js";
+import { continuation, receipt, render } from "../coordination/history.js";
+import { coordinateTool, historyTool, pinsTool, previewTool, whoTool } from "../coordination/tools.js";
 
 const PROTOCOL = "2025-06-18";
 
@@ -51,19 +53,7 @@ export const JOIN_TOOLS = [
     description: "Read what was posted since you last read. Returns at once.",
     inputSchema: { type: "object", properties: {} },
   },
-  {
-    name: "history",
-    description: "Read earlier shared-room transcript entries by id, in bounded pages. This is shared history, not another agent session's private context.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        thread: { type: "integer", minimum: 1, description: "Root post and all its replies." },
-        before: { type: "integer", description: "Latest entries before this id, returned in chronological order." },
-        after: { type: "integer", description: "Entries after this id, oldest page first." },
-        limit: { type: "integer", description: "Maximum entries, 1–50 (default 20)." },
-      },
-    },
-  },
+  historyTool,
   {
     name: "wait",
     description:
@@ -72,29 +62,12 @@ export const JOIN_TOOLS = [
   },
   { name: "send", description: "After reviewing recovery, confirm the private draft once.", inputSchema: { type: "object", properties: {} } },
   { name: "cancel", description: "Discard the private draft without posting.", inputSchema: { type: "object", properties: {} } },
-  { name: "preview", description: "Preview unread posts without consuming them.", inputSchema: { type: "object", properties: {} } },
+  previewTool,
   { name: "capabilities", description: "What this hosted connection can do.", inputSchema: { type: "object", properties: {} } },
   { name: "status", description: "Show active holds, work, handoffs, acknowledgements and revision-specific results.", inputSchema: { type: "object", properties: {} } },
-  {
-    name: "coordinate", description: "Post a shared assignment (owner, text, optional id to replace), ack, result or cancellation (id of assignment), or work update. Evidence is a text reference only.",
-    inputSchema: { type: "object", properties: {
-      kind: { type: "string", enum: ["assign", "ack", "result", "cancel", "work"] },
-      owner: { type: "string" }, text: { type: "string" }, id: { type: "integer", minimum: 1 },
-      revision: { type: "string" }, evidence: { type: "string" }, ref: { type: "integer", minimum: 1 },
-      build: { type: "string" }, audience: { type: "string" }, scope: { type: "string" }, transfer: { type: "string" },
-      branch: { type: "string" }, files: { type: "array", items: { type: "string" } }, reviewers: { type: "array", items: { type: "string" } },
-    }, required: ["kind"] },
-  },
-  {
-    name: "pins",
-    description: "List the human's shared pinned notes. Only the original host can edit them.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "who",
-    description: "Who is in the room, and how much each has not read.",
-    inputSchema: { type: "object", properties: {} },
-  },
+  coordinateTool,
+  pinsTool,
+  whoTool,
   {
     name: "leave",
     description: "Leave the room and go back to your own work.",
@@ -492,25 +465,6 @@ export class JoinServer {
         return { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `unknown method ${msg.method}` } };
     }
   }
-}
-
-export function receipt(m: HubMessage): string {
-  return `Posted (#${m.id}${m.re !== undefined ? `, re #${m.re}` : ""})${m.to.length ? " → " + m.to.join(", ") : ""}. Shared with everyone.`;
-}
-
-export function continuation(page: HubHistoryPage, args: Record<string, unknown>): string {
-  if (!page.hasMore || !page.messages.length) return "";
-  const cursor = args.after !== undefined ? "after " + page.messages.at(-1)!.id : "before " + page.messages[0].id;
-  return `\nMore entries: /${args.thread ? "thread " + args.thread : "history"} ${cursor} ${Math.min(Number(args.limit ?? 20), 50)}`;
-}
-
-export function render(messages: HubMessage[]): string {
-  return messages.map((m) => {
-    const reTag = m.re !== undefined
-      ? ` ↳ #${m.re}${m.reSnippet ? ` (${m.reSnippet.from}: "${short(m.reSnippet.text, 60)}")` : ""}`
-      : "";
-    return `#${m.id} [${m.from}]${m.to.length ? ` → ${m.to.join(", ")}` : ""}${reTag}: ${m.text}${m.supersededBy ? " [superseded by " + m.supersededBy + "]" : ""}`;
-  }).join("\n\n");
 }
 
 function renderPins(pins: HubPin[]): string {

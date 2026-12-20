@@ -33,7 +33,7 @@ it("prints one managed resume hint after close and works from another project", 
     { cwd, env, input, encoding: "utf8", timeout: 30_000 },
   );
 
-  const first = run(a, "start", undefined, "/pin add Keep this decision\n/q\n");
+  const first = run(a, "start", undefined, "/pin add Keep this decision\n/hold Keep the build --until testing ends\n/work Reviewing --rev abc\n/q\n");
   const hints = first.match(/Resume with: room resume (room-[a-f0-9]+)/g) ?? [];
   expect(hints).toHaveLength(1);
   const id = hints[0].split(" ").at(-1)!;
@@ -43,7 +43,11 @@ it("prints one managed resume hint after close and works from another project", 
   expect(JSON.parse(readFileSync(join(config, "rooms", id, "pins.json"), "utf8"))).toMatchObject([{ text: "Keep this decision" }]);
   expect(existsSync(join(a, ".room", "main", "transcript.jsonl"))).toBe(false);
 
-  const second = run(b, "resume", id);
+  const second = run(b, "resume", id, "/who\n/status\n/history 3\n/q\n");
+  expect(second).toContain("claude: idle");
+  expect(second).toContain("HOLD · until testing ends — Keep the build");
+  expect(second).toContain("WORK · revision abc — Reviewing");
+  expect(second).toContain("OUTSTANDING");
   expect(second.match(/Resume with: room resume /g)).toHaveLength(1);
   expect(second).toContain(`Resume with: room resume ${id}`);
   const resumed = resolveManagedRoom(id, env)!;

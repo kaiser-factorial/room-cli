@@ -1,6 +1,6 @@
 /** Shared coordination is a projection of numbered posts. Only the host creates
  * these fields, never a participant's text or a client-supplied author. */
-import { replyId, type HubMessage } from "@kaiser-factorial/room-protocol";
+import { createMessage, replyId, type HubMessage } from "@kaiser-factorial/room-protocol";
 
 export interface Person { id: string; name: string }
 export const HOST = "host";
@@ -30,7 +30,7 @@ export interface Action {
   reviewers?: Person[];
 }
 
-export function storedMessage(m: HubMessage, raw: SharedMessage): SharedMessage {
+export function storedMessage(m: HubMessage, raw: Partial<SharedMessage>): SharedMessage {
   const out: SharedMessage = { ...m };
   if (typeof raw.authorId === "string") out.authorId = raw.authorId;
   if (Array.isArray(raw.recipients) && raw.recipients.every(id => typeof id === "string")) out.recipients = raw.recipients;
@@ -46,6 +46,7 @@ export function storedMessage(m: HubMessage, raw: SharedMessage): SharedMessage 
 }
 
 export interface RosterEntry {
+  managed?: { state: string; cursor: number; lastAddressed?: number };
   wake?: { adapter: string; state: "listening" | "registered" | "paused"; last?: { id: number; outcome: string; read: boolean } };
   name: string;
   harness?: string;
@@ -68,8 +69,12 @@ export function rosterLine(m: RosterEntry, me?: string): string {
   const role = !m.disconnected && m.name === me ? " (you)" : "";
   const state = m.disconnected ? " [disconnected]" : m.waiting ? " [waiting]" : "";
   const last = m.wake?.last;
-  return `- ${m.name}${role}${state}: ${m.unread} unread` +
+  const delivery = m.managed
+    ? `${m.managed.state} · cursor #${m.managed.cursor} · ${m.unread} pending`
+    : `${m.unread} unread`;
+  return `- ${m.name}${role}${state}: ${delivery}` +
     (m.addressed === undefined ? "" : ` · ${m.addressed} addressed`) +
+    (m.managed?.lastAddressed ? ` · last addressed #${m.managed.lastAddressed}` : "") +
     (m.role ? ` · role ${m.role}` : "") +
     (m.wake ? ` · wake ${m.wake.adapter} ${m.wake.state}` : "") +
     (last ? ` · #${last.id} ${last.outcome} (${last.read ? "read" : "unread"})` : "") +
@@ -78,8 +83,9 @@ export function rosterLine(m: RosterEntry, me?: string): string {
     (m.lastAck ? ` · last ack #${m.lastAck.id}${m.lastAck.revision ? " for " + m.lastAck.revision : ""}` : "");
 }
 
-const closedBy = (m: SharedMessage) => m.action && ["cancel", "assign", "release", "replace"].includes(m.action.kind);
-export function replacement(messages: SharedMessage[], id: number): SharedMessage | undefined {
+type Link = Pick<SharedMessage, "id" | "action" | "re">;
+const closedBy = (m: Link) => m.action && ["cancel", "assign", "release", "replace"].includes(m.action.kind);
+export function replacement<T extends Link>(messages: T[], id: number): T | undefined {
   return messages.find(m => m.re === id && closedBy(m));
 }
 
@@ -99,7 +105,7 @@ function list(v: unknown, label: string): string[] | undefined {
   }))];
 }
 
-export function prepareAction(
+function prepareAction(
   args: Record<string, unknown>, actor: Person, people: Person[], messages: SharedMessage[], pins: { id: number }[],
 ): { action: Action; text: string; re?: number; to: Person[] } {
   const kind = args.kind as Kind;
@@ -109,12 +115,14 @@ export function prepareAction(
   const parent = re === undefined ? undefined : messages.find(m => m.id === re);
   const task = parent?.action?.kind === "assign" ? parent.action : undefined;
   const resolve = (name: unknown) => {
-    const p = people.find(p => p.name.toLowerCase() === String(name).replace(/^@/, "").toLowerCase());
+    if (typeof name !== "string" || !name.trim()) throw new Error("Choose a participant from /who");
+    const p = people.find(p => p.name.toLowerCase() === name.replace(/^@/, "").toLowerCase());
     if (!p) throw new Error(`No connected participant named ${name}. Check /who.`);
     return p;
   };
   const to: Person[] = [];
-  const body = String(args.text ?? "").trim();
+  if (args.text !== undefined && typeof args.text !== "string") throw new Error("Expected message text");
+  const body = (args.text ?? "").trim();
   if (!body && kind !== "ack") throw new Error(`Provide text for /${kind}`);
   if (re !== undefined && !parent) throw new Error(`No message #${re}`);
   if (kind === "work" && re !== undefined) throw new Error("Use /work TEXT");
@@ -140,7 +148,12 @@ export function prepareAction(
     }
     if (kind === "assign") {
       a.owner = resolve(args.owner);
-      a.reviewers = list(args.reviewers, "reviewers")?.map(resolve);
+      const reviewers = list(args.reviewers, "reviewers")?.map(resolve);
+      if (reviewers) {
+        const unique = new Map(reviewers.map(p => [p.id, p]));
+        unique.delete(a.owner.id);
+        if (unique.size) a.reviewers = [...unique.values()];
+      }
       to.push(a.owner, ...a.reviewers ?? []);
       parts.push(a.owner.name);
       if (a.reviewers) parts.push("review " + a.reviewers.map(p => p.name).join(", "));
@@ -181,36 +194,67 @@ export function prepareAction(
   return { text: parts.join(" · ") + (body ? " — " + body : ""), action: a, re, to: [...targets.values()] };
 }
 
-export function statusText(room: string, messages: SharedMessage[], people: Person[], roster: RosterEntry[], pins: { id: number; text: string; author: string; at: string }[]): string {
+/** Only the room supplies the next transcript ID, current roster and identity. */
+export function actionMessage(
+  id: number, args: Record<string, unknown>, actor: Person, people: Person[], messages: SharedMessage[], pins: { id: number }[],
+): SharedMessage & { action: Action } {
+  const { text, action, re, to } = prepareAction(args, actor, people, messages, pins);
+  const msg = createMessage({ id, from: actor.name, text, at: new Date().toISOString(), re }, [], n => messages.find(m => m.id === n));
+  return { ...msg, action, authorId: actor.id, to: to.map(p => p.name), recipients: to.map(p => p.id) };
+}
+
+export function activeHolds(messages: SharedMessage[]): SharedMessage[] {
+  return messages.filter(m => ["hold", "replace"].includes(m.action?.kind ?? "") && !replacement(messages, m.id));
+}
+
+/** Handoffs are tracked separately for every owner and reviewer. A result
+ * for an earlier revision stays in the thread without satisfying the request. */
+export function handoffs(messages: SharedMessage[]) {
+  const responses = new Map<number, SharedMessage[]>();
+  for (const m of messages) {
+    if (!m.re || !m.action) continue;
+    const group = responses.get(m.re) ?? [];
+    group.push(m);
+    responses.set(m.re, group);
+  }
+  return messages.filter(m => m.action?.kind === "assign").map(m => {
+    const a = m.action!;
+    const replies = responses.get(m.id) ?? [];
+    const changed = replies.find(closedBy);
+    const participants = [a.owner!, ...a.reviewers ?? []].map(p => {
+      const reports = replies.filter(r => r.authorId === p.id && ["ack", "result"].includes(r.action!.kind));
+      const ack = reports.find(r => r.action!.kind === "ack");
+      const returned = reports.some(r => r.action!.kind === "result" && (!a.revision || r.action!.revision === a.revision));
+      const pending = changed ? "" : !ack ? "awaiting acknowledgement" : !returned ? "awaiting result" : "";
+      return { p, reports, ack, returned, pending };
+    });
+    return { m, a, changed, participants };
+  });
+}
+
+export function statusText(heading: string, messages: SharedMessage[], people: Person[], roster: RosterEntry[], pins: { id: number; text: string; author: string; at: string }[], me?: string): string {
   const name = (p: Person) => people.find(x => x.id === p.id)?.name ?? `${p.name} (disconnected)`;
   const line = (m: SharedMessage) => `#${m.id} [${m.from} · ${when(m.at)}] ${m.text}`;
-  const out = [`ROOM  ${room}`, "ACTIVE HOLDS"];
-  const holds = messages.filter(m => ["hold", "replace"].includes(m.action?.kind ?? "") && !replacement(messages, m.id));
+  const out = [heading, "ACTIVE HOLDS"];
+  const holds = activeHolds(messages);
   out.push(...(holds.length ? holds.map(line) : ["None recorded."]));
   for (const pin of pins) out.push(`PIN #${pin.id} [${pin.author} · ${when(pin.at)}] ${pin.text}`);
-  out.push("PARTICIPANTS · connection activity only", ...roster.map(m => rosterLine(m)));
+  out.push(roster.some(m => m.managed) ? "PARTICIPANTS · cursors track turn progress, acknowledgements are explicit" : "PARTICIPANTS · connection activity only", ...roster.map(m => rosterLine(m, me)));
   const work = new Map<string, SharedMessage>();
   for (const m of messages) if (m.action?.kind === "work") work.set(m.authorId!, m);
   out.push("LAST REPORTED WORK", ...[...work.values()].map(line), "HANDOFFS");
   const claims = new Map<string, SharedMessage>();
   const outstanding: string[] = [];
-  for (const m of messages) {
-    const a = m.action;
-    if (a?.kind !== "assign") continue;
-    const changed = replacement(messages, m.id);
+  for (const { m, a, changed, participants } of handoffs(messages)) {
     out.push(line(m) + (changed ? ` → superseded by #${changed.id} ${changed.text}` : ""));
-    const responses = messages.filter(x => x.re === m.id && ["ack", "result"].includes(x.action?.kind ?? ""));
-    for (const p of [a.owner!, ...a.reviewers ?? []]) {
-      const reports = responses.filter(r => r.authorId === p.id);
-      const ack = reports.find(r => r.action!.kind === "ack");
-      const results = reports.filter(r => r.action!.kind === "result");
-      const returned = results.some(r => !a.revision || r.action!.revision === a.revision);
-      const pending = !ack ? "awaiting acknowledgement" : !returned ? "awaiting result" : "";
-      out.push(`  ${name(p)} · ${ack ? "acknowledged #" + ack.id : "no acknowledgement"} · ${returned ? "result returned" : "no matching result"}`);
+    for (const { p, reports, ack, returned, pending } of participants) {
+      const managed = roster.find(member => member.name === name(p))?.managed;
+      const delivery = managed && pending ? (managed.cursor < m.id ? ` · pending at cursor #${managed.cursor}` : " · cursor reached request") : "";
+      out.push(`  ${name(p)} · ${ack ? "acknowledged #" + ack.id : "no acknowledgement"} · ${returned ? "result returned" : "no matching result"}${delivery}`);
       if (!changed && pending) outstanding.push(`#${m.id} ${name(p)} · ${pending}${a.revision ? " for " + a.revision : ""}`);
       for (const r of reports) out.push(`    ${line(r)}` + (r.action!.kind === "result" && a.revision && r.action!.revision !== a.revision ? ` (does not cover ${a.revision})` : ""));
     }
-    if (!changed) for (const file of a.files ?? []) {
+    if (participants.some(p => p.pending)) for (const file of a.files ?? []) {
       const prior = claims.get(file);
       if (prior && prior.action!.owner!.id !== a.owner!.id) out.push(`  Possible overlap: ${file} with #${prior.id} (${prior.action!.branch ?? "unspecified branch"})`);
       claims.set(file, m);

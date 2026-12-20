@@ -1,6 +1,6 @@
 /** Host-side wake routing. No process handles, credentials or harness commands. */
 import { wakeEvent, wakeOutcomes, type WakeEvent, type WakeReceipt } from "@kaiser-factorial/room-protocol";
-import { HOST, replacement, type Person, type SharedMessage } from "./coordination.js";
+import { HOST, replacement, type Person, type SharedMessage } from "../coordination/model.js";
 
 export interface Subscription {
   adapter: string;

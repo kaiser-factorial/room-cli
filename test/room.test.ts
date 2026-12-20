@@ -235,6 +235,28 @@ describe("Room", () => {
     return { room, fakes, ui };
   }
 
+  it("allows a tool-less seat to explicitly acknowledge and report, leaving ordinary text alone", async () => {
+    const replies: string[] = [];
+    const { room, fakes, ui } = await open({ a: replies, b: [] });
+    const id = room.transcript.last + 1;
+    const ack = `[coordinate] /ack #${id}`;
+    const result = `[coordinate] /result #${id} valid --rev r1`;
+    replies.push(`/ack #${id}`, "Example\n" + ack, ack + "\n" + result + " --ref 999", ack + "\n" + result);
+    const prompts = fakes.get("a")!.prompts;
+    try {
+      await room.coordinate({ kind: "assign", owner: "a", text: "test @b", revision: "r1" }).done;
+      await room.say("@a show an example");
+      await room.say("@a invalid evidence");
+      expect(ui.lines.join("\n")).toContain("Unknown result post");
+      expect(room.status()).toContain("awaiting acknowledgement");
+      await room.say("@a final");
+      expect(prompts[3]).toContain(`#${id} [Corina] awaiting acknowledgement for r1`);
+      expect(room.status()).toContain("OUTSTANDING\nNone recorded.");
+      expect(fakes.get("b")!.prompts).toHaveLength(0);
+      expect(room.transcript.entries.filter(e => e.action).map(e => e.action!.kind)).toEqual(["assign", "ack", "result"]);
+    } finally { await room.stop(); }
+  });
+
   it("records chunked uppercase and lowercase passes without streaming their marker as chat", async () => {
     const events: Array<{ seat: string; ev: SeatEvent }> = [];
     const passes: string[] = [];

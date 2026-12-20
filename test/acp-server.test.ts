@@ -131,6 +131,12 @@ describe("room acp", () => {
     const seats = await ed.prompt(s.sessionId, "/seats");
     expect(seats.text).toMatch(/^```\n {2}room mode: sequential\n {2}a +mode default/);
 
+    const task = await ed.prompt(s.sessionId, "/assign a check the controls --rev demo");
+    expect(task.text).toContain("ASSIGN · a · revision demo");
+    expect(task.text).toContain("**a>** ok");
+    expect(task.text).not.toContain("**b>**");
+    expect((await ed.prompt(s.sessionId, "/status")).text).toContain("awaiting acknowledgement for demo");
+
     const combined = await ed.prompt(s.sessionId, "/parallel >> say switched");
     expect(combined.text).toContain("room mode: parallel");
     expect(combined.text).toContain("**a>** switched");

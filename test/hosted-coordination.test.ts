@@ -8,7 +8,8 @@ import { tagsIn } from "@kaiser-factorial/room-protocol";
 import { connections, membersDir, memberships } from "../src/hub/client.js";
 import { Hub, readHostedTranscript } from "../src/hub/hub.js";
 import { JoinServer } from "../src/hub/join.js";
-import { coordinationArgs, participantCommand } from "../src/hub/participant.js";
+import { coordinationArgs } from "../src/coordination/commands.js";
+import { participantCommand } from "../src/hub/participant.js";
 import { hookOutput } from "../src/hub/hook.js";
 
 const cleanup: (() => void | Promise<void>)[] = [];

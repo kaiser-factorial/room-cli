@@ -195,6 +195,11 @@ export class ReplUI implements RoomUI {
     }
   }
 
+  commandLine(text: string, human: string): string {
+    this.names.add(human);
+    return this.names.highlight(sanitizeForTerminal(text));
+  }
+
   private colourOf(seat: string): (t: string) => string {
     let c = this.colours.get(seat);
     if (!c) {
@@ -545,7 +550,7 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
       continue;
     }
     if (text.startsWith("/")) {
-      await runCommand(room, command, (l, style) => out.write((style?.dim && out.isTTY ? `\x1b[2m${sanitizeForTerminal(l)}\x1b[22m` : sanitizeForTerminal(l)) + "\n"));
+      await runCommand(room, command, (l, style) => out.write((style?.dim && out.isTTY ? `\x1b[2m${sanitizeForTerminal(l)}\x1b[22m` : ui.commandLine(l, room.opts.human)) + "\n"));
       if (message) void room.say(message).catch(report);
       continue;
     }

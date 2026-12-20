@@ -9,6 +9,8 @@
  * same server through `mcp-bridge.ts` over stdio.
  */
 import { replyId } from "@kaiser-factorial/room-protocol";
+import type { HistoryOptions } from "../coordination/history.js";
+import { coordinateTool, historyTool, pinsTool, previewTool, whoTool } from "../coordination/tools.js";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -17,6 +19,11 @@ import { fileURLToPath } from "node:url";
 /** What the tools do; the room implements it. Each returns text for the seat. */
 export interface RoomTools {
   inbox(seat: string): string;
+  preview(seat: string): string;
+  who(seat: string): string;
+  pins(): string;
+  history(seat: string, args: HistoryOptions): string;
+  coordinate(seat: string, args: Record<string, unknown>): Promise<string>;
   post(seat: string, text: string, re?: number): string | Promise<string>;
   status(seat: string): string;
   show(seat: string, args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string;
@@ -50,9 +57,10 @@ export const TOOLS = [
   },
   {
     name: "status",
-    description: "Who is working, queued, in the background, or benched, and the room's settings.",
+    description: "Seat activity, room settings, active holds, handoffs, acknowledgements and revision-specific results.",
     inputSchema: { type: "object", properties: {} },
   },
+  whoTool, previewTool, historyTool, coordinateTool, pinsTool,
   {
     name: "show",
     description:
@@ -199,6 +207,16 @@ export class RoomMcp {
     switch (name) {
       case "inbox":
         return this.tools.inbox(seat);
+      case "pins":
+        return this.tools.pins();
+      case "preview":
+        return this.tools.preview(seat);
+      case "who":
+        return this.tools.who(seat);
+      case "history":
+        return this.tools.history(seat, a);
+      case "coordinate":
+        return this.tools.coordinate(seat, a);
       case "post": {
         const text = str(a.text);
         if (!text) throw new Error("post needs text");

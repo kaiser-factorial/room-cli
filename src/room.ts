@@ -28,7 +28,11 @@ import {
   revParse,
   topLevel,
 } from "./git.js";
+import { actionMessage, HOST, rosterLine, statusText, type Person, type SharedMessage } from "./coordination/model.js";
+import { annotated, continuation, historyPage, receipt, render, type HistoryOptions } from "./coordination/history.js";
+import { managedRosterEntry, managedSeat, pendingFor, reminders, sharedEntries, sharedEntry, turnTargets } from "./coordination/managed.js";
 import { buildStamp } from "./build-info.js";
+import { finalActions } from "./coordination/commands.js";
 import { assertManagedWorktreePath, assertManagedWorktreeRoot } from "./managed-worktrees.js";
 import { emptyPolicy, makeDecider, type Action, type HumanChoice, type Policy, type SeatPolicy } from "./permissions.js";
 import { BACKGROUND, buildPreamble, LAND, PASS, roleList, rolePrompt } from "./preamble.js";
@@ -182,6 +186,9 @@ interface Thread {
   /** Human entry that started this thread, if any. */
   requestId?: number;
   queue: string[];
+  /** Seats queued solely by structured requests, so withdrawal can drop a
+   * pending turn without cancelling unrelated tags or a turn in progress. */
+  assignments: Map<string, Set<number>>;
   answering: Set<string>;
   /** Seat-to-seat wakes so far, against the cap. */
   wakes: number;
@@ -719,7 +726,10 @@ export class Room {
     this.checkReply(re);
     const { text: body } = parseAddress(text, this.seatNames);
     const tags = humanTags(text, this.seatNames);
-    const request = this.transcript.append(this.opts.human, "message", body, undefined, undefined, re);
+    const to = tags.all ? this.activeSeats().filter(x => !this.muted.has(x)) : tags.seats;
+    const request = this.transcript.append(this.opts.human, "message", body, undefined, undefined, re, {
+      authorId: HOST, to, recipients: to.map(n => managedSeat(n).id),
+    });
     if (this.useDesks) void this.checkDirty();
     for (const t of tags.seats) if (this.benched.has(t)) this.unbench(t);
     // `!`: interrupt a busy seat so it reads this now.
@@ -769,7 +779,7 @@ export class Room {
     const entries = this.transcript.entries;
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
-      if ((e.kind === "message" || e.kind === "pass") && this.seatNames.includes(e.from) && this.activeSeats().includes(e.from)) return e.from;
+      if (!e.action && (e.kind === "message" || e.kind === "pass") && this.seatNames.includes(e.from) && this.activeSeats().includes(e.from)) return e.from;
     }
     return undefined;
   }
@@ -835,8 +845,9 @@ export class Room {
 
   // ---- threads: who answers, in what order ----
 
-  private startThread(queue: string[], first = false, requestId?: number): Promise<RoundResult> {
+  private startThread(queue: string[], first = false, requestId?: number, assignmentId?: number): Promise<RoundResult> {
     const { thread, done } = this.newThread(queue, requestId);
+    if (assignmentId) for (const seat of queue) thread.assignments.set(seat, new Set([assignmentId]));
     if (first) this.threads.unshift(...this.threads.splice(this.threads.indexOf(thread), 1));
     this.pump();
     return done;
@@ -849,6 +860,7 @@ export class Room {
       id: ++this.threadCount,
       requestId,
       queue: [...new Set(queue)],
+      assignments: new Map(),
       answering: new Set(),
       wakes: 0,
       held: [],
@@ -882,6 +894,7 @@ export class Room {
         const i = t.queue.findIndex((s) => !this.active.has(s) && !this.starting.has(s) && !this.background.has(s));
         if (i < 0) break;
         const [seat] = t.queue.splice(i, 1);
+        t.assignments.delete(seat);
         batch.push(seat);
         if (parallel) {
           if (batch.length === 1) this.opts.ui.status(`parallel round: ${[seat, ...t.queue.filter((s) => !this.active.has(s) && !this.background.has(s))].join(", ")}`);
@@ -923,8 +936,8 @@ export class Room {
         const entry = await this.runTurn(seat, { emit, parallel, cancelled: () => t.cancelled, after: order?.wait, requestId: t.requestId });
         const cut = this.interrupted.delete(seat) && entry?.text.endsWith(`(interrupted by ${this.opts.human})`);
         if (entry?.kind === "message" && !cut && !t.cancelled && !this.stopped) {
-          this.maybeBackground(seat, entry.text);
-          this.route(t, seat, entry.text);
+          if (!entry.action) this.maybeBackground(seat, entry.text);
+          this.routeEntry(seat, entry, t);
         }
       } catch (err) {
         this.opts.ui.status(`${seat}: ${(err as Error).message}`);
@@ -946,17 +959,33 @@ export class Room {
    * waits in its unread part. Seat-to-seat wakes stop at the cap, and two
    * seats volleying short replies are paused.
    */
-  private route(t: Thread, from: string, text: string): void {
-    const { ui } = this.opts;
+  private replyTargets(from: string, text: string): string[] {
     const lines = text.split("\n").filter((l) => l.trim());
     const edges = lines.length <= 2 ? lines.join("\n") : `${lines[0]}\n${lines[lines.length - 1]}`;
     const all = /(?:^|[\s(,;:>"'*_])@all\b/i.test(edges.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " "));
     let mentions = scanMentions(edges, [...this.seatNames, this.opts.human]).filter((m) => m !== from);
-    const human = this.opts.human.toLowerCase();
-    if (mentions.some((m) => m.toLowerCase() === human)) ui.status(`${from} asked for ${this.opts.human}`);
-    mentions = mentions.filter((m) => m.toLowerCase() !== human);
     if (all) mentions = [...new Set([...mentions, ...this.activeSeats().filter((s) => s !== from && !this.muted.has(s))])];
+    return mentions;
+  }
+
+  private routeEntry(from: string, entry: Entry, thread?: Thread): void {
+    const targets = entry.action
+      ? turnTargets(sharedEntry(entry), this.people(), sharedEntries(this.transcript.entries))
+      : entry.to ?? [];
+    if (!targets.length) return;
+    const t = thread ?? this.threads.find(x => x.answering.has(from)) ?? this.newThread([]).thread;
+    const assignmentId = entry.action?.kind === "assign" ? entry.id : entry.action?.kind === "result" ? entry.re : undefined;
+    this.routeTargets(t, from, entry.text, targets, assignmentId);
+    if (!thread) this.pump();
+  }
+
+  private routeTargets(t: Thread, from: string, text: string, mentions: string[], assignmentId?: number): void {
+    const { ui } = this.opts;
     for (const m of mentions) {
+      if (m === this.opts.human) {
+        ui.status(`${from} asked for ${m}`);
+        continue;
+      }
       if (this.benched.has(m)) {
         ui.status(`${from} → ${m}, but ${m} is benched; @${m} to bring it back`);
         continue;
@@ -969,7 +998,11 @@ export class Room {
         ui.status(`${from} → ${m}, who is mid-turn; it reads this next time`);
         continue;
       }
-      if (t.queue.includes(m) || t.held.includes(m)) continue;
+      const queued = t.queue.includes(m) || t.held.includes(m);
+      if (!assignmentId) t.assignments.delete(m);
+      else if (!queued) t.assignments.set(m, new Set([assignmentId]));
+      else t.assignments.get(m)?.add(assignmentId);
+      if (queued) continue;
       const cap = this.cap;
       if (cap !== null && t.wakes >= cap * CEILING) {
         t.held.push(m);
@@ -1100,7 +1133,8 @@ export class Room {
       return false;
     }
     for (const t of this.threads) t.queue.splice(0, t.queue.length, ...t.queue.filter((s) => s !== name));
-    if (from === "human") this.transcript.append(this.opts.human, "message", `@${name} (in the background) ${task}`);
+    if (from === "human") this.transcript.append(this.opts.human, "message", `@${name} (in the background) ${task}`, undefined, undefined, undefined,
+      { authorId: HOST, to: [name], recipients: [managedSeat(name).id] });
     else this.transcript.append("room", "system", `${name} went on working in the background: ${task}`);
     ui.status(`${name} is working in the background: ${task} (/stop ${name} to cancel)`);
     const run = this.runBackground(name, task).finally(() => this.background.delete(name));
@@ -1157,7 +1191,10 @@ export class Room {
       await this.closeTurn(name, entry, result.text);
     }
     this.saveState();
-    if (!this.stopped && entry.kind === "message") this.maybeBackground(name, entry.text);
+    if (!this.stopped && entry.kind === "message") {
+      if (entry.action) this.routeEntry(name, entry);
+      else this.maybeBackground(name, entry.text);
+    }
   }
 
   /**
@@ -1256,6 +1293,7 @@ export class Room {
       (handoff ? `${handoff}\n---\n\n` : "") +
       note +
       (cut ? `${cut}\n\n` : "") +
+      reminders(sharedEntries(this.transcript.entries.filter(e => e.action)), name, delta) +
       (rendered || `[room]: Your turn. Reply ${PASS} if you have nothing to add.`) +
       (desk ? `\n\n${desk}` : "")
     );
@@ -1362,9 +1400,27 @@ export class Room {
         ? this.transcript.append(name, "message", `${reply}\n\n(interrupted by ${by})`, steps, this.state.contextIds?.[name])
         : this.transcript.append("room", "system", `${name} was interrupted by ${by}.`, steps);
     }
+    if (!this.withTools.has(name) && r.stopReason === "end_turn" && reply.startsWith("[coordinate] /")) {
+      let messages: SharedMessage[] | undefined;
+      try {
+        // Validate both halves of an ack/result pair before recording either.
+        messages = finalActions(reply)?.map(args => this.prepare(args, name));
+      } catch (err) {
+        this.opts.ui.status(`${name} coordination declined: ${(err as Error).message}`);
+        return this.transcript.append(name, "message", reply, steps, this.state.contextIds?.[name]);
+      }
+      if (messages) {
+        let entry!: Entry;
+        for (const message of messages) {
+          entry = this.recordAction(message, name, message === messages.at(-1) ? steps : undefined);
+          this.opts.ui.status(`${name} recorded ${message.action!.kind} #${entry.id}`);
+        }
+        return entry;
+      }
+    }
     return !reply || PASS_REPLY.test(reply) || r.stopReason === "cancelled"
       ? this.transcript.append(name, "pass", "", steps, this.state.contextIds?.[name])
-      : this.transcript.append(name, "message", reply, steps, this.state.contextIds?.[name]);
+      : this.transcript.append(name, "message", reply, steps, this.state.contextIds?.[name], undefined, this.replyRouting(name, reply));
   }
 
   /** Bench a seat whose failures will not clear by themselves. */
@@ -1745,6 +1801,61 @@ export class Room {
 
   get sharedSkills(): Skill[] { return this.opts.skillLibrary?.active ?? this.opts.skills ?? []; }
 
+  // ---- shared coordination, backed by the native transcript ----
+
+  private people(): Person[] {
+    return [{ id: HOST, name: this.opts.human }, ...this.seatNames.map(managedSeat)];
+  }
+
+  private replyRouting(seat: string, text: string) {
+    const to = this.replyTargets(seat, text);
+    const recipients = this.people().filter(p => to.includes(p.name)).map(p => p.id);
+    return { authorId: managedSeat(seat).id, to, recipients };
+  }
+
+  private prepare(args: Record<string, unknown>, seat?: string) {
+    const actor = seat ? managedSeat(seat) : { id: HOST, name: this.opts.human };
+    return actionMessage(this.transcript.last + 1, args, actor, this.people(), sharedEntries(this.transcript.entries), this.listPins());
+  }
+
+  private recordAction(m: SharedMessage, seat?: string, steps?: Entry["steps"]) {
+    const entry = this.transcript.append(m.from, "message", m.text, steps, seat ? this.state.contextIds?.[seat] : undefined, m.re, m);
+    if (m.re && (m.action?.kind === "replace" || m.action?.kind === "release")) {
+      const pins = this.listPins();
+      if (pins.some(p => p.id === m.re)) this.savePins(pins.filter(p => p.id !== m.re));
+    }
+    if (m.re && (m.action?.kind === "cancel" || m.action?.kind === "assign")) {
+      for (const t of this.threads) {
+        for (const [target, ids] of t.assignments) {
+          if (!ids.delete(m.re) || ids.size) continue;
+          t.assignments.delete(target);
+          t.queue = t.queue.filter(n => n !== target);
+          t.held = t.held.filter(n => n !== target);
+        }
+      }
+    }
+    return entry;
+  }
+
+  /** Only the operator command path calls this. Agent calls always use the
+   * endpoint's own identity and the existing seat-to-seat scheduler. */
+  coordinate(args: Record<string, unknown>): { message: SharedMessage; done: Promise<RoundResult> } {
+    const message = this.prepare(args);
+    this.recordAction(message);
+    const targets = turnTargets(message, this.people(), sharedEntries(this.transcript.entries));
+    for (const seat of targets) {
+      if (this.benched.has(seat)) this.unbench(seat);
+      if (this.background.has(seat)) this.opts.ui.status(`${seat} is in the background. @${seat}! to interrupt.`);
+    }
+    const wanted = targets.filter(s => !this.background.has(s));
+    if (wanted.length) {
+      if (this.useDesks) void this.checkDirty();
+      const id = message.action?.kind === "assign" ? message.id : message.re;
+      return { message, done: this.startThread(wanted, false, message.id, id) };
+    }
+    return { message, done: Promise.resolve({ cancelled: false }) };
+  }
+
   // ---- the room's MCP tools, called by a seat mid-turn ----
 
   private checkReply(re?: number): void {
@@ -1755,8 +1866,13 @@ export class Room {
   private toolsFor(): RoomTools {
     return {
       inbox: (seat) => this.inbox(seat),
+      preview: (seat) => this.preview(seat),
+      pins: () => this.listPins().map(p => `#${p.id} ${p.text}`).join("\n") || "No pinned notes.",
+      who: (seat) => this.who(seat),
+      history: (_seat, args) => this.history(args),
+      coordinate: (seat, args) => this.post(seat, args),
       post: (seat, text, re) => this.post(seat, text, re),
-      status: (seat) => this.statusFor(seat),
+      status: (seat) => this.status(seat),
       show: (seat, args) => this.show(args),
       diff: (seat, args) => this.diffFor(seat, args.seat ?? seat),
       skills: (_seat, args) => searchSkills(this.sharedSkills, args.query, 40, args),
@@ -1772,9 +1888,29 @@ export class Room {
     };
   }
 
+  private cursor(seat: string): number {
+    return this.reading.get(seat) ?? this.state.cursors[seat] ?? 0;
+  }
+
+  history(args: HistoryOptions): string {
+    const page = historyPage(sharedEntries(this.transcript.entries), args);
+    return (render(page.messages) || "No entries in that range.") + continuation(page, args);
+  }
+
+  preview(name?: string): string {
+    const messages = sharedEntries(this.transcript.entries);
+    const seats = name ? this.seatNames.filter(n => n.toLowerCase() === name.replace(/^@/, "").toLowerCase()) : this.seatNames;
+    if (!seats.length) throw new Error("Choose a seat from /who");
+    return seats.map(s => {
+      const pending = pendingFor(messages, managedSeat(s), this.cursor(s));
+      const more = pending.length > 20 ? ` (first 20, continue with /history after ${pending[19].id})` : "";
+      return `${s} · ${pending.length} pending${more}\n` + (render(annotated(messages, pending.slice(0, 20))) || "Nothing new.");
+    }).join("\n\n");
+  }
+
   /** What others said since the seat last read; marks it read, so its next turn does not repeat it. */
   private inbox(seat: string): string {
-    const from = this.reading.get(seat) ?? this.state.cursors[seat] ?? 0;
+    const from = this.cursor(seat);
     const news = this.transcript.since(from).filter((e) => e.from !== seat);
     if (this.reading.has(seat)) this.reading.set(seat, this.transcript.last);
     const text = renderDelta(news, seat, [this.opts.human, "room"], undefined, undefined, undefined, this.transcript.entries);
@@ -1782,14 +1918,19 @@ export class Room {
   }
 
   /** Post now, mid-turn. Tags on its first or last line wake seats as a reply's would. */
-  private async post(seat: string, text: string, re?: number): Promise<string> {
+  private async post(seat: string, input: string | Record<string, unknown>, re?: number): Promise<string> {
     if (!this.active.has(seat)) throw new Error("post works during your turn only; reply normally instead");
+    let message = typeof input === "string" ? undefined : this.prepare(input, seat);
+    const text = typeof input === "string" ? input : message!.text;
+    if (message) re = message.re;
     this.checkReply(re);
     if (PASS_REPLY.test(text.trim())) return "Not posted: passing is for your final reply.";
     const limit = this.opts.postLimit ?? 3;
     const gap = this.opts.postGapMs ?? 5000;
-    const mine = this.posts.get(seat) ?? { count: 0, at: 0, text: "" };
-    if (text === mine.text) throw new Error("Not posted: you just posted that.");
+    const prior = this.posts.get(seat);
+    const mine = prior ?? { count: 0, at: 0, text: "" };
+    const key = message ? JSON.stringify([re, text]) : text;
+    if (key === mine.text) throw new Error("Not posted: you just posted that.");
     if (mine.count >= limit) {
       const refused = `Not posted: ${limit} posts a turn is the limit. Put the rest in your final reply.`;
       if (!this.moderator) throw new Error(refused);
@@ -1798,27 +1939,27 @@ export class Room {
       this.transcript.append("room", "system", line);
       this.opts.ui.status(line);
       if (v.verdict === "hold") throw new Error(`${refused} (The moderator held it: ${v.reason})`);
-      if (!this.active.has(seat)) throw new Error("post works during your turn only; reply normally instead");
+      if (!this.active.has(seat) || this.posts.get(seat) !== prior) throw new Error("Turn or post changed while waiting. Check status first.");
+      // IDs, ownership and supersession can change during moderation.
+      if (typeof input !== "string") message = this.prepare(input, seat);
     }
     const wait = mine.at + gap - Date.now();
     if (wait > 0) throw new Error(`Not posted: one post every ${Math.round(gap / 1000)}s; try again in ${Math.ceil(wait / 1000)}s, or keep working.`);
-    this.posts.set(seat, { count: mine.count + 1, at: Date.now(), text });
-    const entry = this.transcript.append(seat, "message", text, undefined, this.state.contextIds?.[seat], re);
+    const entry = message ? this.recordAction(message, seat)
+      : this.transcript.append(seat, "message", text, undefined, this.state.contextIds?.[seat], re, this.replyRouting(seat, text));
+    this.posts.set(seat, { count: mine.count + 1, at: Date.now(), text: key });
     const { ui } = this.opts;
-    const display = re === undefined ? text : `#${entry.id} ↳ #${re} ${text}`;
+    const display = re !== undefined ? `#${entry.id} ↳ #${re} ${text}` : message ? `#${entry.id} ${text}` : text;
     if (ui.posted) ui.posted(seat, display);
     else ui.status(`${seat} posted: ${display}`);
-    if (!this.background.has(seat) || /@/.test(text)) {
-      const t = this.threads.find((x) => x.answering.has(seat)) ?? this.newThread([]).thread;
-      this.route(t, seat, text);
-      this.pump();
-    }
+    this.routeEntry(seat, entry);
+    if (message) return receipt(message);
     return re === undefined ? "Posted." : `Posted (#${entry.id}, re #${re}).`;
   }
 
-  private statusFor(seat: string): string {
+  private roster(messages: SharedMessage[]) {
     const queued = this.queued;
-    const rows = this.seatNames.map((s) => {
+    return this.seatNames.map((s) => {
       const state = this.background.has(s)
         ? "working in the background"
         : this.active.has(s) || this.starting.has(s)
@@ -1828,12 +1969,24 @@ export class Room {
             : queued.includes(s)
               ? `queued (${queued.indexOf(s) + 1})`
               : "idle";
-      return `- ${s}${s === seat ? " (you)" : ""}: ${state}${this.roleOf(s) ? `, role ${this.roleOf(s)}` : ""}`;
+      return managedRosterEntry(messages, s, this.cursor(s), state + (this.muted.has(s) ? ", muted" : ""), this.roleOf(s));
+    });
+  }
+
+  who(seat?: string): string {
+    const roster = this.roster(sharedEntries(this.transcript.entries));
+    return [`- ${this.opts.human} (human)`, ...roster.map(m => rosterLine(m, seat))].join("\n");
+  }
+
+  status(seat?: string): string {
+    const messages = sharedEntries(this.transcript.entries);
+    const pins = this.listPins().map(p => {
+      const entry = messages.find(m => m.id === p.id);
+      return { ...p, author: entry?.text.split(" pinned: ")[0] ?? this.opts.human, at: entry?.at ?? "" };
     });
     const cap = this.cap;
-    return [
+    const heading = [
       `Room "${this.opts.name}", ${this.opts.human} is the human.`,
-      ...rows,
       `mode ${this.state.mode}; untagged messages wake ${this.state.wake === "last" ? "whoever spoke last" : "everyone"}; ` +
         `seat-to-seat wakes per thread: ${cap === null ? "no limit" : cap}` +
         (this.useDesks ? `; trunk ${this.state.branch}` : "") +
@@ -1845,6 +1998,7 @@ export class Room {
             : `\n${this.opts.human}'s ${this.state.base.branch} conflicts with the trunk and has not come in yet`
           : ""),
     ].join("\n");
+    return statusText(heading, messages, this.people(), this.roster(messages), pins, seat);
   }
 
   private show(args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string {

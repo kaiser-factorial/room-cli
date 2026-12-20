@@ -9,11 +9,11 @@ import { highlightDraft } from "./draft.js";
 import { TerminalNames, terminalColour } from "../ui/names.js";
 import { MarkdownLines } from "../ui/markdown.js";
 import { sanitizeForTerminal } from "../ui/terminal.js";
-import { continuation, receipt } from "./join.js";
-import { rosterLine, type RosterEntry } from "./coordination.js";
-import { coordinationArgs, coordinationHelp, historyArgs } from "./participant.js";
+import { continuation, receipt, short } from "../coordination/history.js";
+import { rosterLine, type RosterEntry } from "../coordination/model.js";
+import { coordinationArgs, coordinationHelp, historyArgs } from "../coordination/commands.js";
 import { callHub } from "./client.js";
-import { probeHub, Hub, readHubFile, short, type HubHistoryPage, type HubMessage, type HubPin } from "./hub.js";
+import { probeHub, Hub, readHubFile, type HubHistoryPage, type HubMessage, type HubPin } from "./hub.js";
 
 function pinLine(p: HubPin): string { return `#${p.id} [${sanitizeForTerminal(p.author)}]: ${sanitizeForTerminal(p.text)}`; }
 export function messageLine(m: HubMessage): string {

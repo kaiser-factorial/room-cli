@@ -18,9 +18,10 @@ import { configDir } from "../settings.js";
 import { claimWake, finishWake, pendingWake, subscribe, type Subscription, type WakeLog } from "./wake.js";
 import type { WakeEvent } from "@kaiser-factorial/room-protocol";
 
-import { HOST, prepareAction, replacement, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "./coordination.js";
-import { addressedTo, createMessage, mentionsIn, tagsIn, readMessage, replyId, resolveReply } from "@kaiser-factorial/room-protocol";
-export type { HubMessage };
+import { HOST, actionMessage, activeHolds, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "../coordination/model.js";
+import { addressedTo, createMessage, mentionsIn, tagsIn, readMessage, replyId } from "@kaiser-factorial/room-protocol";
+import { annotated, historyPage, short, type HistoryPage as HubHistoryPage } from "../coordination/history.js";
+export type { HubMessage, HubHistoryPage };
 export { addressedTo, tagsIn } from "@kaiser-factorial/room-protocol";
 
 /** A note pinned by the human, backed by an entry in the shared transcript. */
@@ -39,12 +40,6 @@ export interface HostedSummary {
   bytes: number;
   count: number;
   last?: string;
-}
-
-export interface HubHistoryPage {
-  messages: HubMessage[];
-  hasMore: boolean;
-  lastId: number;
 }
 
 export interface HubInfo {
@@ -361,12 +356,12 @@ export class Hub {
   }
 
   activeHolds(): HubMessage[] {
-    return this.messages.filter(x => ["hold", "replace"].includes(x.action?.kind ?? "") && !replacement(this.messages, x.id));
+    return activeHolds(this.messages);
   }
 
   recent(count: number): HubMessage[] {
     const shown = new Set([...this.activeHolds(), ...this.pins].map(m => m.id));
-    return count ? this.annotated(this.messages.filter(m => m.from !== "room" && !shown.has(m.id)).slice(-count)) : [];
+    return count ? annotated(this.messages, this.messages.filter(m => m.from !== "room" && !shown.has(m.id)).slice(-count)) : [];
   }
 
   leave(token: string): void {
@@ -413,16 +408,15 @@ export class Hub {
 
   coordinate(args: Record<string, unknown>, token?: string): HubMessage {
     const actor = token === undefined ? { id: HOST, name: this.human } : this.member(token);
-    const { text, action, re, to } = prepareAction(args, actor, this.people(), this.messages, this.pins);
-    const msg = createMessage({ id: this.lastId + 1, from: actor.name, text, at: new Date().toISOString(), re }, [], id => this.messages.find(m => m.id === id));
-    const sent = this.publish({ ...msg, action, authorId: actor.id, to: to.map(p => p.name), recipients: to.map(p => p.id) });
+    const sent = this.publish(actionMessage(this.lastId + 1, args, actor, this.people(), this.messages, this.pins));
+    const { re, action } = sent;
     if (token !== undefined) this.member(token).lastPost = sent.id;
-    if (re && (action.kind === "release" || action.kind === "replace")) this.unpin(re);
+    if (re && (action?.kind === "release" || action?.kind === "replace")) this.unpin(re);
     return sent;
   }
 
   status(): string {
-    return statusText(this.name, this.messages, this.people(), this.who(true), this.pins);
+    return statusText(`ROOM  ${this.name}`, this.messages, this.people(), this.who(true), this.pins);
   }
 
   /** Human-owned context notes. Removing a pin does not erase its transcript entry. */
@@ -447,29 +441,8 @@ export class Hub {
   }
 
   history(o: { before?: number; after?: number; limit?: number; thread?: number; reader?: Member; through?: number } = {}): HubHistoryPage {
-    if (o.before !== undefined && o.after !== undefined) throw new Error("use before or after, not both");
-    for (const n of [o.before, o.after]) if (n !== undefined && (!Number.isSafeInteger(n) || n < 0)) throw new Error("history cursor must be a nonnegative integer");
-    if (o.limit !== undefined && (!Number.isSafeInteger(o.limit) || o.limit < 1)) throw new Error("history limit must be a positive integer");
-    const limit = Math.min(o.limit ?? 20, 50);
-    const after = o.after;
-    const before = o.before;
-    let source = this.messages;
-    if (o.thread !== undefined) {
-      const ids = new Set([replyId(o.thread)]);
-      source = source.filter(m => {
-        if (!ids.has(m.id) && !(m.re && ids.has(m.re))) return false;
-        ids.add(m.id);
-        return true;
-      });
-    }
-    const picked = o.reader ? this.after(o.reader).filter(m => m.from !== "room" && m.id <= (o.through ?? this.lastId))
-      : after !== undefined
-      ? source.filter((m) => m.id > after)
-      : before !== undefined
-        ? source.filter((m) => m.id < before)
-        : source;
-    const messages = o.reader || after !== undefined ? picked.slice(0, limit) : picked.slice(-limit);
-    return { messages: this.annotated(messages), hasMore: picked.length > messages.length, lastId: this.lastId };
+    const unread = o.reader && this.after(o.reader).filter(m => m.from !== "room" && m.id <= (o.through ?? this.lastId));
+    return historyPage(this.messages, o, unread);
   }
 
   private ensurePrivateDir(): void {
@@ -602,16 +575,6 @@ export class Hub {
 
   private after(m: Member): HubMessage[] {
     return this.messages.filter(x => x.id > m.cursor && (x.authorId ? x.authorId !== m.id : x.from !== m.name));
-  }
-
-  private annotated(messages: HubMessage[]): HubMessage[] {
-    return messages.map((m) => {
-      const changed = m.action?.kind === "assign" ? replacement(this.messages, m.id) : undefined;
-      if (changed) m = { ...m, supersededBy: `#${changed.id} ${changed.text}` };
-      if (m.re === undefined) return m;
-      const reSnippet = resolveReply(m.re, id => this.messages.find(p => p.id === id));
-      return reSnippet ? { ...m, reSnippet } : m;
-    });
   }
 
   private member(token: string, touch = true): Member {
@@ -820,11 +783,6 @@ export class Hub {
       return send(res, 409, { error: (err as Error).message });
     }
   }
-}
-
-export function short(text: string, n: number): string {
-  const t = text.replace(/\s+/g, " ").trim();
-  return t.length > n ? t.slice(0, n - 1) + "…" : t;
 }
 
 export function readHubFile(name: string, env: NodeJS.ProcessEnv = process.env): HubInfo | undefined {

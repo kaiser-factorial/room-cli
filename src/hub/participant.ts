@@ -1,7 +1,7 @@
 /** Terminal adapter for the same hosted session used by room mcp. */
 import { createInterface } from "node:readline";
 import { highlightDraft } from "./draft.js";
-import { parsePost, replyId } from "@kaiser-factorial/room-protocol";
+import { parsePost } from "@kaiser-factorial/room-protocol";
 import { sanitizeForTerminal } from "../ui/terminal.js";
 import { TerminalNames } from "../ui/names.js";
 import { JoinServer } from "./join.js";
@@ -9,10 +9,7 @@ import { CompanionRelay } from "./companion-relay.js";
 import { companionProfile } from "./companion.js";
 import { savedCliChat } from "./client.js";
 
-export const coordinationHelp = [
-  "/status · /work TEXT · /assign NAME TEXT [--rev REV] [--reviewers A,B] [--branch B] [--files a,b] [--replace ID]",
-  "/ack ID [TEXT] · /result ID TEXT [--rev REV] [--ref ID] [--evidence REF] · /cancel ID REASON",
-].join("\n");
+import { commandId, coordinationArgs, coordinationHelp, historyArgs } from "../coordination/commands.js";
 
 const help = [
   "Type a message or /re #ID TEXT. Use /post TEXT for literal slash commands.",
@@ -22,53 +19,12 @@ const help = [
   coordinationHelp,
 ].join("\n");
 
-export function historyArgs(line: string): { before?: number; after?: number; limit?: number; thread?: number } {
-  const m = /^\/(?:history|thread\s+#?([1-9]\d*))(?:\s+(before|after)\s+#?(\d+))?(?:\s+(\d+))?$/.exec(line);
-  if (!m || [m[1], m[3], m[4]].some(v => v && !Number.isSafeInteger(+v)) || m[4] === "0")
-    throw new Error("Use /history [before|after ID] [limit] or /thread ID [before|after ID] [limit]");
-  return { ...(m[1] ? { thread: +m[1] } : {}), ...(m[2] ? { [m[2]]: +m[3] } : {}), ...(m[4] ? { limit: +m[4] } : {}) };
-}
-
-function id(s: string): number {
-  if (!/^#?[1-9]\d*$/.test(s)) throw new Error("Expected a message ID like #42");
-  return replyId(Number(s.replace(/^#/, "")));
-}
-
-export function coordinationArgs(line: string): Record<string, unknown> | undefined {
-  const command = /^\/(assign|ack|work|result|cancel|hold|replace|release)(?:\s+([\s\S]*))?$/.exec(line);
-  if (!command) return;
-  const kind = command[1];
-  const [head, ...options] = (command[2] ?? "").split(/\s+--/);
-  const args: Record<string, unknown> = { kind };
-  const first = /^(\S+)(?:\s+([\s\S]*))?$/.exec(head);
-  if (kind === "hold" || kind === "work") args.text = head;
-  else {
-    if (kind === "assign") args.owner = first?.[1];
-    else args.id = id(first?.[1] ?? "");
-    args.text = first?.[2] ?? "";
-  }
-  for (const option of options) {
-    const match = /^(\w+)\s+(.+)$/.exec(option);
-    if (!match) throw new Error(`Invalid option --${option}`);
-    const [, key, value] = match;
-    if (key === "rev" && ["assign", "work", "result"].includes(kind)) args.revision = value;
-    else if (key === "until" && ["hold", "replace"].includes(kind)) args.condition = value;
-    else if (key === "replace" && kind === "assign") args.id = id(value);
-    else if (key === "ref" && kind === "result") args.ref = id(value);
-    else if ((key === "evidence" && kind === "result") || (key === "branch" && kind === "assign")) args[key] = value;
-    else if (["build", "audience", "scope", "transfer"].includes(key) && ["assign", "work", "result"].includes(kind)) args[key] = value;
-    else if (["files", "reviewers"].includes(key) && kind === "assign") args[key] = value.split(",").map(s => s.trim());
-    else throw new Error(`Unknown option --${key} for /${kind}`);
-  }
-  return args;
-}
-
 export function participantCommand(line: string): [string, Record<string, unknown>] {
   if (line === "/pins" || line === "/pin list") return ["pins", {}];
   if (["/who", "/inbox", "/preview", "/status", "/send", "/cancel", "/rooms", "/capabilities"].includes(line)) return [line.slice(1), {}];
   if (line.startsWith("/history") || line.startsWith("/thread")) return ["history", historyArgs(line)];
   const wait = /^\/wait(?:\s+(\d+))?(?:\s+(addressed|re\s+(#?\d+)))?$/.exec(line);
-  if (wait) return ["wait", { ...(wait[1] ? { seconds: +wait[1] } : {}), ...(wait[3] ? { re: id(wait[3]) } : wait[2] ? { addressed: true } : {}) }];
+  if (wait) return ["wait", { ...(wait[1] ? { seconds: +wait[1] } : {}), ...(wait[3] ? { re: commandId(wait[3]) } : wait[2] ? { addressed: true } : {}) }];
   if (line.startsWith("/post ")) return ["post", { text: line.slice(6) }];
   const action = coordinationArgs(line);
   if (action) return ["coordinate", action];

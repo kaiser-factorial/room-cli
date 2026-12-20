@@ -3,7 +3,7 @@ import { TerminalNames, nameColour } from "../src/ui/names.js";
 import { renderMarkdown } from "../src/ui/markdown.js";
 import { sanitizeForTerminal } from "../src/ui/terminal.js";
 import { messageLine } from "../src/hub/host.js";
-import { receipt, render } from "../src/hub/join.js";
+import { receipt, render } from "../src/coordination/history.js";
 import type { HubMessage } from "../src/hub/hub.js";
 
 const styled = (token: string, index = nameColour(token.replace(/^@/, ""))) =>

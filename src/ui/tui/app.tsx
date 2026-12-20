@@ -78,7 +78,7 @@ export function BlockView({ block, chip, human, live, maxLines, thoughts = "brie
     return (
       <Box flexDirection="column" marginTop={1}>
         {block.parts.map((p, i) => (
-          <PartView key={i} part={p} />
+          <PartView key={i} part={p} names={names} />
         ))}
       </Box>
     );

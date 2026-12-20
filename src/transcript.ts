@@ -7,10 +7,14 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync,
 import { gunzipSync } from "node:zlib";
 import { dirname } from "node:path";
 import type { Step } from "./activity.js";
+import { replacement, type SharedMessage } from "./coordination/model.js";
 
 export type EntryKind = "message" | "pass" | "commit" | "system";
 
-export interface Entry {
+/** Optional on old transcripts. Never copy a provider session or endpoint. */
+type Routing = Partial<Pick<SharedMessage, "authorId" | "recipients" | "to" | "action">>;
+
+export interface Entry extends Routing {
   /** Monotonic, 1-based. Cursors are entry ids. */
   id: number;
   ts: string;
@@ -64,13 +68,17 @@ export class Transcript {
     return this.entries.length ? this.entries[this.entries.length - 1].id : 0;
   }
 
-  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"], contextId?: string, re?: number): Entry {
+  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"], contextId?: string, re?: number, routing?: Routing): Entry {
     const entry: Entry = { id: this.last + 1, ts: new Date().toISOString(), from, kind, text };
+    if (routing) {
+      const { authorId, recipients, to, action } = routing;
+      Object.assign(entry, { authorId, recipients, to, action });
+    }
     if (re !== undefined) entry.re = re;
     if (steps?.items.some((i) => "tool" in i)) entry.steps = steps;
     if (contextId) entry.contextId = contextId;
-    this.entries.push(entry);
     appendFileSync(this.path, JSON.stringify(entry) + "\n", { mode: 0o600 });
+    this.entries.push(entry);
     return entry;
   }
 
@@ -105,7 +113,10 @@ export function renderDelta(entries: Entry[], forSeat: string, trusted: string[]
   for (const e of entries) {
     const ownContext = e.from === forSeat && (currentContextId === undefined || e.contextId === currentContextId || (!e.contextId && !includeUnscopedOwn));
     const skipOwn = ownContext && (e.kind === "message" || e.kind === "pass");
-    if (includeEntryIds && !skipOwn) lines.push(`[room]: Transcript entry #${e.id}`);
+    if ((includeEntryIds || e.action) && !skipOwn) {
+      const changed = e.action && allEntries && replacement(allEntries, e.id);
+      lines.push(`[room]: Transcript entry #${e.id}` + (changed ? ` (superseded by #${changed.id})` : ""));
+    }
     if (e.activity && (e.activity.seat !== forSeat || !ownContext)) {
       lines.push(`[room]: ${e.activity.seat}'s tool calls this turn:\n${e.activity.lines.map((l) => `  - ${l}`).join("\n")}`);
     }
@@ -114,14 +125,14 @@ export function renderDelta(entries: Entry[], forSeat: string, trusted: string[]
     // the room's line, what the seat said between them is the seat's.
     if (e.steps && (e.steps.seat !== forSeat || !ownContext)) {
       const seat = e.steps.seat;
-      const own = e.kind === "message" && e.from === seat;
+      const own = e.kind === "message" && e.from === seat && !e.action;
       const turn = e.steps.items
         .filter((i) => own || "tool" in i)
         .map((i) => ("tool" in i ? `[room]: ${seat} tool: ${i.tool}` : `[${seat}]: ${neutralizeLabels(i.text)}`));
       if (e.kind === "pass") turn.push(`[room]: ${seat} passed.`);
       if (e.kind === "system" || e.kind === "commit") turn.push(`[room]: ${e.text}`);
-      lines.push(turn.join("\n"));
-      continue;
+      if (turn.length) lines.push(turn.join("\n"));
+      if (!e.action) continue;
     }
     switch (e.kind) {
       case "message": {

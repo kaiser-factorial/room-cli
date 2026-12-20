@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Room, type RoomUI } from "../src/room.js";
+import { runCommand } from "../src/commands.js";
+import { fakeCliSeat } from "./fixtures/index.js";
 import { createManagedRoom, listManagedRooms, migrateLegacyRooms, resolveManagedRoom } from "../src/managed-store.js";
 import { archiveManagedRoom, readManagedTranscript } from "../src/history.js";
 import type { Seat, SeatConfig, SeatEvent } from "../src/seat/types.js";
@@ -40,6 +42,13 @@ class FakeSeat implements Seat {
 
 const seat: SeatConfig = { name: "a", adapter: "acp", command: "fake" };
 const ui: RoomUI = { seatEvent() {}, askHuman: async () => "deny", status() {} };
+async function command(room: Room, text: string) {
+  const lines: string[] = [];
+  const turns: Promise<unknown>[] = [];
+  await runCommand(room, text, l => lines.push(l), done => turns.push(done));
+  await Promise.all(turns);
+  return lines.join("\n");
+}
 async function open(id: string, cwd: string, git = false) {
   let stub!: FakeSeat;
   const room = await Room.open({ managed: { id }, name: "review", cwd, seats: [seat], human: "Corina", ui, git, tools: false, makeSeat: (c) => stub = new FakeSeat(c) });
@@ -58,6 +67,93 @@ function repo(file: string) {
 }
 
 describe("global managed conversations", () => {
+  it("preserves handoffs, supersession, holds and native IDs across a restart and bounded project handoff", async () => {
+    process.env.ROOM_CONFIG_DIR = tmp();
+    const cwd = tmp();
+    const record = createManagedRoom(cwd, "review");
+    const { room, stub } = await open(record.id, cwd);
+    const pin = room.addPin("keep server up");
+    const hold = room.transcript.last + 1;
+    expect(await command(room, `/replace #${pin.id} keep server up --until review finishes`)).toContain(`#${hold}`);
+    expect(await command(room, "/pins")).toContain("no pinned notes");
+    await command(room, "/work checking builds --rev one");
+    expect(stub.prompts).toHaveLength(0);
+    const old = room.transcript.last + 1;
+    await command(room, "/assign a check build --rev one");
+    const current = room.transcript.last + 1;
+    await command(room, `/assign @a check again --rev two --replace #${old}`);
+    expect(stub.prompts[1]).toContain(`Transcript entry #${current}`);
+    expect(stub.prompts[1]).toContain(`Active hold #${hold}`);
+    for (let i = 0; i < 25; i++) await command(room, `/work update ${i}`);
+    await room.stop();
+
+    const resumed = await open(record.id, cwd);
+    expect(resumed.stub.calls[0]).toContain("resume ");
+    const before = JSON.stringify(resumed.room.state.cursors);
+    const status = await command(resumed.room, "/status");
+    expect(status).toContain(`#${current} a · awaiting acknowledgement for two`);
+    expect(status).toContain("update 24");
+    expect(status).not.toContain("update 23");
+    expect(status).not.toContain(resumed.stub.sid!);
+    expect(await command(resumed.room, `/thread #${old} 1`)).toContain(`/thread ${old} before ${current} 1`);
+    expect(await command(resumed.room, `/history before ${old + 1} 1`)).toContain(`superseded by #${current}`);
+    expect(await command(resumed.room, "/preview @a")).toContain("25 pending");
+    expect(await command(resumed.room, "/who")).toContain("25 pending");
+    expect(JSON.stringify(resumed.room.state.cursors)).toEqual(before);
+    expect(resumed.stub.prompts).toHaveLength(0);
+    await resumed.room.stop();
+
+    const moved = await open(record.id, tmp());
+    try {
+      await moved.room.say("@a what is pending?");
+      expect(moved.stub.prompts[0]).toContain(`Active hold #${hold}`);
+      expect(moved.stub.prompts[0]).toContain(`#${current} [Corina] awaiting acknowledgement for two`);
+      expect(moved.stub.prompts[0]).not.toContain("awaiting acknowledgement for one");
+      expect(await command(moved.room, `/cancel #${current} obsolete`)).toContain("CANCEL");
+      await command(moved.room, `/release #${hold} review finished`);
+      expect(moved.room.status()).toContain("ACTIVE HOLDS\nNone recorded.");
+      expect(moved.room.status()).toContain("OUTSTANDING\nNone recorded.");
+      expect(moved.stub.prompts).toHaveLength(1);
+    } finally { await moved.room.stop(); }
+  });
+
+  it("validates operator commands without posting or waking a seat on error", async () => {
+    process.env.ROOM_CONFIG_DIR = tmp();
+    const cwd = tmp();
+    const { room, stub } = await open(createManagedRoom(cwd, "review").id, cwd);
+    try {
+      const last = room.transcript.last;
+      for (const text of ["/history after -1", "/thread 0", "/preview unknown", "/assign ghost test", "/assign a test --bad x", "/hold wait", "/ack 999", "/status @a hello"]) {
+        expect(await command(room, text)).toMatch(/usage|Use|Choose|No |Unknown|Provide/);
+      }
+      expect(room.transcript.last).toBe(last);
+      expect(stub.prompts).toHaveLength(0);
+      const task = room.transcript.last + 1;
+      await command(room, "/assign Corina decide --rev q");
+      await command(room, `/ack #${task}`);
+      await command(room, `/result #${task} approved --rev q`);
+      expect(room.status()).toContain("OUTSTANDING\nNone recorded.");
+      expect(stub.prompts).toHaveLength(0);
+    } finally { await room.stop(); }
+  });
+
+  it("records an explicit report through the CLI seat process without an MCP server", async () => {
+    process.env.ROOM_CONFIG_DIR = tmp();
+    const cwd = tmp();
+    const record = createManagedRoom(cwd, "review");
+    const room = await Room.open({ managed: { id: record.id }, name: "review", cwd, seats: [fakeCliSeat("tester", tmp())], human: "Operator", ui, git: false, tools: false });
+    await room.start();
+    try {
+      const id = room.transcript.last + 1;
+      await command(room, "/assign tester check --rev aa");
+      await room.say(`@tester >> say [coordinate] /ack #${id}`);
+      await room.say(`@tester >> say [coordinate] /result #${id} checked --rev aa`);
+      expect(room.status()).toContain("OUTSTANDING\nNone recorded.");
+      expect(room.history({ thread: id })).toContain("RESULT · revision aa");
+      expect(room.who()).not.toContain(room.state.sessions.tester);
+    } finally { await room.stop(); }
+  });
+
   it("resolves duplicate display names by stable ID across projects", () => {
     process.env.ROOM_CONFIG_DIR = tmp();
     const a = createManagedRoom(tmp(), "review");

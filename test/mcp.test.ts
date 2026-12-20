@@ -118,6 +118,133 @@ async function openRoom(scripts: Record<string, Reply[]>, cwd = tmp(), git = fal
 const said = (room: Room) => room.transcript.entries.filter((e) => e.kind === "message").map((e) => `${e.from}: ${e.text}`);
 
 describe("room MCP tools", () => {
+  it("binds structured reports to the active seat and tracks revisions through a real endpoint", async () => {
+    const replies: string[] = [];
+    let id = 0;
+    const { room, fakes } = await openRoom({
+      a: [async (_prompt, call) => {
+        replies.push(await call("coordinate", { kind: "hold", authorId: "host", text: "halt", condition: "ready" }));
+        replies.push(await call("coordinate", { kind: "ack", id, from: "b", authorId: "host" }));
+        replies.push(await call("coordinate", { kind: "ack", id }));
+        replies.push(await call("coordinate", { kind: "result", id, text: "old build", revision: "old" }));
+        replies.push(await call("coordinate", { kind: "work", text: "retesting @all" }));
+        replies.push(await call("post", { text: "extra" }));
+        return "[pass]";
+      }, async (_p, call) => {
+        replies.push(await call("coordinate", { kind: "result", id, text: "verified", revision: "new", evidence: "summary.txt" }));
+        return "[pass]";
+      }],
+      b: [async (_p, call) => {
+        replies.push(await call("coordinate", { kind: "ack", id, from: "a" }));
+        return "[coordinate] /ack #" + id;
+      }],
+    });
+    try {
+      room.opts.postGapMs = 0;
+      id = room.transcript.last + 1;
+      await room.coordinate({ kind: "assign", owner: "a", text: "test @all", revision: "new" }).done;
+      expect(fakes.get("b")!.prompts).toHaveLength(0);
+      expect(replies[0]).toMatch(/error: Only the host/);
+      expect(replies[1]).toContain(`re #${id}`);
+      expect(replies[2]).toMatch(/Already acknowledged/);
+      expect(replies[5]).toMatch(/3 posts a turn/);
+      expect(room.status()).toContain("does not cover new");
+      expect(room.status()).toContain("awaiting result for new");
+      expect(room.who()).toMatch(/last ack #\d+ for new/);
+      await room.say("@b check");
+      expect(replies[6]).toMatch(/Only the assigned/);
+      expect(room.transcript.entries.filter(e => e.action?.kind === "ack").map(e => e.from)).toEqual(["a"]);
+      await room.say("@a check again");
+      expect(room.status()).toContain("OUTSTANDING\nNone recorded.");
+      expect(room.history({ thread: id })).toContain("summary.txt");
+      const url = fakes.get("a")!.endpoint!.url;
+      const rejected = await rpc(url, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "coordinate", arguments: { kind: "work", text: "late" } } });
+      expect(rejected.body.result.isError).toBe(true);
+    } finally { await room.stop(); }
+  });
+
+  it("previews new entries without consuming the inbox, even while another seat is queued", async () => {
+    let ready!: () => void, release!: () => void;
+    const started = new Promise<void>(r => ready = r);
+    const gate = new Promise<void>(r => release = r);
+    const replies: string[] = [];
+    const { room, fakes } = await openRoom({
+      a: [async (_prompt, call) => {
+        ready();
+        await gate;
+        for (const tool of ["preview", "history", "who", "preview", "inbox", "preview"]) replies.push(await call(tool, { seat: "b" }));
+        return "[pass]";
+      }], b: [],
+    });
+    try {
+      const first = room.say("@a start");
+      await started;
+      const queued = room.coordinate({ kind: "assign", owner: "b", text: "check the preview" });
+      expect(room.who()).toMatch(/b: queued.*1 addressed/);
+      expect(room.preview("b")).toContain("check the preview");
+      room.coordinate({ kind: "cancel", id: queued.message.id, text: "withdrawn" });
+      release();
+      await Promise.all([first, queued.done]);
+      expect(replies[0]).toContain("superseded by");
+      expect(replies[1]).toContain("check the preview");
+      expect(replies[2]).toContain("a (you): answering");
+      expect(replies[3]).toBe(replies[0]);
+      expect(replies[4]).toContain("withdrawn");
+      expect(replies[5]).toContain("Nothing new.");
+      expect(fakes.get("b")!.prompts).toHaveLength(0);
+    } finally { release(); await room.stop(); }
+  });
+
+  it("sends a seat assignment and result along the existing capped turn thread", async () => {
+    const { room, fakes, ui } = await openRoom({
+      a: [async (_p, call) => {
+        await call("coordinate", { kind: "assign", owner: "b", text: "test @c" });
+        return "[pass]";
+      }],
+      b: [async (_p, call) => {
+        await call("coordinate", { kind: "result", id: assignment, text: "done @all" });
+        return "[pass]";
+      }], c: [],
+    });
+    const assignment = room.transcript.last + 2;
+    try {
+      room.setCap(1);
+      await room.say("@a begin");
+      expect(fakes.get("a")!.prompts).toHaveLength(1);
+      expect(fakes.get("b")!.prompts[0]).toContain(`Transcript entry #${assignment}`);
+      expect(fakes.get("c")!.prompts).toHaveLength(0);
+      expect(room.history({ thread: assignment })).toContain("RESULT");
+      expect(ui.lines.join("\n")).toMatch(/b → a.*held/);
+    } finally { await room.stop(); }
+  });
+
+  it("keeps an unrelated tag when a pending handoff is replaced and tracks the new reviewers independently", async () => {
+    let ready!: () => void, release!: () => void;
+    const started = new Promise<void>(r => ready = r);
+    const gate = new Promise<void>(r => release = r);
+    const { room, fakes } = await openRoom({
+      a: [async (_p, call) => {
+        await call("coordinate", { kind: "assign", owner: "b", text: "first" });
+        await call("post", { text: "@b unrelated question" });
+        ready();
+        await gate;
+        return "[pass]";
+      }], b: [], c: [], d: [],
+    });
+    try {
+      room.opts.postGapMs = 0;
+      const first = room.say("@a begin");
+      await started;
+      const id = room.transcript.entries.find(e => e.action?.kind === "assign")!.id;
+      const next = room.coordinate({ kind: "assign", id, text: "second", owner: "c", reviewers: ["d", "@D", "c"] });
+      release();
+      await Promise.all([first, next.done]);
+      for (const name of ["a", "b", "c", "d"]) expect(fakes.get(name)!.prompts).toHaveLength(1);
+      expect(fakes.get("b")!.prompts[0]).toContain(`#${id} (superseded by #${next.message.id})`);
+      expect(room.status().split("OUTSTANDING\n")[1]).toBe(`#${next.message.id} c · awaiting acknowledgement\n#${next.message.id} d · awaiting acknowledgement`);
+    } finally { release(); await room.stop(); }
+  });
+
   it("speaks MCP: initialize, tools/list, a bad token is refused", async () => {
     const { room, fakes } = await openRoom({ a: [] });
     const url = fakes.get("a")!.endpoint!.url;
@@ -126,7 +253,7 @@ describe("room MCP tools", () => {
     expect(init.body.result.protocolVersion).toBe("2025-06-18");
     expect((await rpc(url, { jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
     const list = await rpc(url, { jsonrpc: "2.0", id: 2, method: "tools/list" });
-    expect(list.body.result.tools.map((t: { name: string }) => t.name)).toEqual(["inbox", "post", "status", "show", "diff", "skills", "skill", "skill_market"]);
+    expect(list.body.result.tools.map((t: { name: string }) => t.name)).toEqual(["inbox", "post", "status", "who", "preview", "history", "coordinate", "pins", "show", "diff", "skills", "skill", "skill_market"]);
     expect((await rpc(url.replace(/[0-9a-f]+$/, "00"), { jsonrpc: "2.0", id: 3, method: "ping" })).status).toBe(404);
     expect(fakes.get("a")!.prompts.length).toBe(0);
     // Junk bodies are answered, not fatal to the room's process.

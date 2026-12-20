@@ -5,7 +5,9 @@
  */
 import { runSkillCommand, type CommandOutput } from "./skill-commands.js";
 import { roleList } from "./preamble.js";
-import type { Room } from "./room.js";
+import type { Room, RoundResult } from "./room.js";
+import { coordinationArgs, historyArgs } from "./coordination/commands.js";
+import { render } from "./coordination/history.js";
 
 export interface SlashCommand {
   name: string;
@@ -14,13 +16,30 @@ export interface SlashCommand {
   aliases?: string[];
 }
 
+export const COORDINATION_COMMANDS: SlashCommand[] = [
+  { name: "/who", description: "Seat activity, delivery cursors, pending posts and last acknowledgements" },
+  { name: "/status", description: "Holds, shared work, handoffs and outstanding revisions" },
+  { name: "/preview", args: "[seat]", description: "Preview pending entries without advancing cursors" },
+  { name: "/history", args: "[before|after ID] [limit]", description: "Read a page of shared history" },
+  { name: "/thread", args: "ID [before|after ID] [limit]", description: "Read a post and its replies" },
+  { name: "/assign", args: "seat text [--rev REV]", description: "Hand off work with optional --reviewers a,b --files x,y --branch B --replace ID" },
+  { name: "/ack", args: "ID [text]", description: "Acknowledge an assignment you own or review" },
+  { name: "/result", args: "ID text [--rev REV]", description: "Report a result with optional --ref ID and --evidence REF" },
+  { name: "/work", args: "text [--rev REV]", description: "Record what you are working on" },
+  { name: "/cancel", args: "ID reason", description: "Withdraw an assignment. Running turns continue." },
+  { name: "/hold", args: "text --until condition", description: "Record a shared hold" },
+  { name: "/replace", args: "ID text --until condition", description: "Replace a hold or pinned note" },
+  { name: "/release", args: "ID reason", description: "Release a hold or pinned note" },
+];
+
 /** Shared by help and the TUI's command picker. */
 export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/parallel", description: "All queued seats answer at once" },
   { name: "/sequential", description: "Seats answer in turn" },
   { name: "/seats", description: "Seats, session modes, and what is queued" },
+  ...COORDINATION_COMMANDS,
   { name: "/role", args: "<seat> [id|none]", description: "Show roles, or give a seat a role (/role alone lists them)" },
-  { name: "/pin", args: "[add <text>|list|remove <id>]", description: "Keep human notes in the handoff to future sessions" },
+  { name: "/pin", args: "[add <text>|list|remove <id>]", aliases: ["/pins"], description: "Keep human notes in the handoff to future sessions" },
   { name: "/cap", args: "[n|+n|off]", description: "Limit seat-to-seat wakes; +n releases held hand-offs" },
   { name: "/mod", args: "[off|you|auto|<model>]", description: "Choose the moderator for room limits" },
   { name: "/wake", args: "all|last", description: "Who an untagged message wakes: everyone or the last speaker" },
@@ -71,8 +90,22 @@ export function splitLeadingCommand(input: string): { command: string; message: 
   return { command, message: text.slice(firstSpace).trim() };
 }
 
-export async function runCommand(room: Room, text: string, out: CommandOutput): Promise<void> {
+export async function runCommand(room: Room, text: string, out: CommandOutput, onRound?: (done: Promise<RoundResult>) => void): Promise<void> {
   const [cmd, ...args] = text.trim().split(/\s+/);
+  try {
+    const action = coordinationArgs(text.trim());
+    if (action) {
+      const { message, done } = room.coordinate(action);
+      out(render([message]));
+      onRound?.(done);
+      return;
+    }
+    if (cmd === "/history" || cmd === "/thread") return out(room.history(historyArgs(text.trim())));
+    if (cmd === "/preview") return out(args.length > 1 ? "usage: /preview [seat]" : room.preview(args[0]));
+    if (cmd === "/status" || cmd === "/who") return out(args.length ? `usage: ${cmd}` : cmd === "/status" ? room.status() : room.who());
+  } catch (err) {
+    return out(`  ${(err as Error).message}`);
+  }
   switch (cmd) {
     case "/skills":
     case "/skill":
@@ -101,7 +134,9 @@ export async function runCommand(room: Room, text: string, out: CommandOutput): 
       }
       return;
     }
+    case "/pins":
     case "/pin": {
+      if (cmd === "/pins" && args.length) return out("  usage: /pins");
       const [action, value] = args;
       if (!action || action === "list") {
         const pins = room.listPins();

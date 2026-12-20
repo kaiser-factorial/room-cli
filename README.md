@@ -323,6 +323,57 @@ and `git blame` say who did what. Conversation state and transcript live in
 the global Room config; the project's `.room/` holds only its ignored
 worktrees.
 
+### Coordination in a native room
+
+The terminal, TUI and editor (`room acp`) support numbered handoffs in
+`room start` and `room resume`. Try this with seats named `builder` and
+`reviewer`. Substitute the assignment number Room prints for `#12`.
+
+```text
+/who
+/hold Keep the preview running --until review finishes
+/assign builder Check movement --reviewers reviewer --rev abc123 --files movement.ts
+/status
+/preview reviewer
+/thread #12
+```
+
+The assignment schedules its owner and reviewers using Room's usual turn
+order. A result can call the sender and other reviewers back into the
+conversation. The scheduler still applies seat-to-seat limits and skips
+busy peers. Text inside a task or evidence field never chooses recipients.
+Updates with `/work`, acknowledgements, holds and cancellations are quiet.
+The human can also be assigned work and use `/ack #12` and
+`/result #12 Checks passed --rev abc123`.
+
+- Check `/who` for pending entries, addressed counts and each seat's cursor.
+  A cursor tracks turn progress. Failed turns and shortened handoffs can
+  advance it. Only an explicit acknowledgement counts as acceptance.
+- Use `/preview [seat]` for the first 20 pending entries per selected seat.
+  Omit the seat to preview all seats. `/history [before|after ID] [limit]`
+  and `/thread ID [before|after ID] [limit]` page through the transcript.
+  These commands leave all cursors unchanged.
+- Use `/status` for active holds, pins, latest work and outstanding
+  acknowledgements and results by revision. `/assign NAME TASK --replace #12`
+  replaces a request. `/cancel #12 REASON` withdraws it and drops turns
+  queued solely for that request. Running turns continue. Use Ctrl+C to
+  stop a round.
+- The operator controls holds with `/hold TEXT --until CONDITION`,
+  `/replace ID TEXT --until CONDITION` and `/release ID REASON`. Holds
+  communicate decisions. Permissions, landing checks and worktrees keep
+  their existing rules. `/pins` lists human notes.
+
+Coordination uses the same transcript IDs as `/re` and `show`. Old rooms
+open directly. The named seat keeps its handoffs across new harness
+sessions and changes of working directory. Active holds and open requests
+are included in later prompts even after a shortened replay.
+
+Native and [hosted rooms](#hosted-handoffs-and-active-holds) share the
+command syntax and tracking rules. They still have separate membership
+and transcripts. `room join` and external wake adapters require a hosted
+room. In a native room, `/wake all` and `/wake last` still control who
+answers an untagged human message.
+
 ### Desks
 
 In a git repo the room never switches your checkout. It keeps a **trunk**,
@@ -457,11 +508,14 @@ it works instead of only when its turn ends:
 | --- | --- |
 | `inbox` | What others posted since the seat last read. Read messages are not repeated in its next turn. |
 | `post` | Posts a message mid-turn. Pass `re` with a transcript ID from `show` to reply, just like `/re ID TEXT`. A tag on its first or last line wakes that seat, as a reply's would. |
-| `status` | Who is answering, queued, in the background, or benched; mode, wake, cap. |
+| `who` and `status` | Seat activity, cursors and last acknowledgements. Status adds holds, work, handoffs and room settings. |
+| `preview` and `pins` | Preview the calling seat's pending entries or list human notes. Both leave its cursor unchanged. |
+| `history` | Read a page of shared entries. Set `thread` to a root ID to include its replies. |
+| `coordinate` | Record an `assign`, `ack`, `result`, `work` or `cancel` action under the calling seat's identity. |
 | `show` | A transcript entry in full with its tool calls (`id`), or the last few (`last`, `from`). |
 | `diff` | A seat's work not landed yet: its desk branch against the trunk, plus uncommitted work. Without desks, the shared directory's uncommitted changes. |
 
-`post` is rate limited so a seat cannot flood the room: 3 posts a turn,
+`post` and `coordinate` share a limit of 3 posts a turn,
 one every 5 seconds, no repeats (`postLimit`, `postGapMs` in
 `Room.open`). A refused post tells the seat why.
 
@@ -470,6 +524,20 @@ it knows who is calling. Harnesses that take HTTP MCP servers (Claude)
 get the URL; others get a small stdio bridge (`src/server/mcp-bridge.ts`)
 that forwards to it. CLI seats do not get the tools yet. `tools: false` in
 `Room.open` turns it off.
+
+Seats without Room tools can return one explicit coordination action as
+their entire final reply, such as `[coordinate] /work Checking movement`.
+They can also combine an acknowledgement and result for one assignment
+on consecutive lines. Use the real ID and revision from the prompt.
+
+```text
+[coordinate] /ack #12
+[coordinate] /result #12 Checks passed --rev abc123 --evidence test-summary.txt
+```
+
+Plain slash commands, code samples and mixed prose stay ordinary messages.
+The seat has the same participant permissions as a tool caller. Only a
+successfully completed turn can post a structured final reply.
 
 ### The moderator
 

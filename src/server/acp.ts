@@ -18,10 +18,10 @@
 import { realpathSync } from "node:fs";
 import type { McpServerEntry, Skill } from "../discover.js";
 import * as acp from "@agentclientprotocol/sdk";
-import { COMMAND_HELP, runCommand, splitLeadingCommand } from "../commands.js";
+import { COMMAND_HELP, COORDINATION_COMMANDS, runCommand, splitLeadingCommand } from "../commands.js";
 import { createManagedRoom, resolveManagedRoom } from "../managed-store.js";
 import type { HumanChoice } from "../permissions.js";
-import { Room, type RoomMode, type RoomUI } from "../room.js";
+import { Room, type RoomMode, type RoomUI, type RoundResult } from "../room.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent, ToolContentView } from "../seat/types.js";
 import { describeError } from "../seat/acp.js";
 import { SkillLibrary } from "../skill-library.js";
@@ -69,6 +69,9 @@ const ROOM_MODES: acp.SessionModeState["availableModes"] = [
 ];
 
 const COMMANDS: acp.AvailableCommand[] = [
+  ...COORDINATION_COMMANDS.map(c => ({
+    name: c.name.slice(1), description: c.description, ...(c.args ? { input: { hint: c.args } } : {}),
+  })),
   { name: "next", description: "Another round with no new message" },
   { name: "seats", description: "Seats, their modes and sessions, and what is queued" },
   { name: "parallel", description: "Every seat answers at once; file changes are refused" },
@@ -264,8 +267,10 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
     if (text.startsWith("/")) {
       const before = room.mode;
       const lines: string[] = [];
-      await runCommand(room, command, (l) => lines.push(l));
+      let round: Promise<RoundResult> | undefined;
+      await runCommand(room, command, (l) => lines.push(l), done => { round = done; });
       ui.block(lines.join("\n"), true);
+      if (round) return (await round).cancelled ? "cancelled" : "end_turn";
       if (room.mode !== before) ui.send({ sessionUpdate: "current_mode_update", currentModeId: room.mode });
       if (message) return (await room.say(message)).cancelled ? "cancelled" : "end_turn";
       return "end_turn";
