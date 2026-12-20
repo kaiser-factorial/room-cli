@@ -215,5 +215,10 @@ export async function runAttachedHost(name: string, human: string, o: { history?
   if (!process.stdin.isTTY) process.stdin.unref?.();
   await callHub(info, "leave", { token: joined.token }, 2000).catch(() => undefined);
   const stillLive = readHubFile(name);
+  if (info.managedId) {
+    print(stillLive && await probeHub(stillLive) ? `Reattach with: room attach ${name}` :
+      `Reopen with: room resume ${info.managedId} --hybrid-as ${name}`);
+    return;
+  }
   print(stillLive && await probeHub(stillLive) ? `Open this live room with: room → Past rooms → ${name}` : `Reopen shared room with: room host ${name}`);
 }

@@ -127,14 +127,15 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
         store={store}
         human={human}
         room={`room ${room.opts.name}`}
-        seats={() =>
-          room.opts.seats.map((s) => ({
+        seats={() => [
+          ...room.opts.seats.map((s) => ({
             name: s.name,
             colour: seatColour(s),
             benched: room.benched.has(s.name),
             background: room.background.has(s.name),
-          }))
-        }
+          })),
+          ...(room.joinedNames ?? []).map(name => ({ name, joined: true, benched: false, background: false })),
+        ]}
         flags={() =>
           [
             room.queued.length ? `next: ${room.queued.join(" → ")}` : "",

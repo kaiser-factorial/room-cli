@@ -32,7 +32,7 @@ import { archiveManagedRoom, humanBytes, listManagedSummaries, pruneManagedRooms
 import { createManagedRoom, freshManagedName, managedNameExists, readManagedRoom, resolveManagedRoom } from "../src/managed-store.js";
 import { applySecrets, hasSettings, loadLastSetup, loadSecrets, loadSettings, saveLastSetup, saveOpenRouterKey, saveSettings, type Settings } from "../src/settings.js";
 import { runAttachedHost, runHost } from "../src/hub/host.js";
-import { listVerifiedHubs, probeHub, readHubFile, readHostedTranscript } from "../src/hub/hub.js";
+import { checkHubBinding, listVerifiedHubs, probeHub, readHubFile, readHostedTranscript } from "../src/hub/hub.js";
 import { JoinServer, runJoinServer } from "../src/hub/join.js";
 import { connections } from "../src/hub/client.js";
 import { runParticipant } from "../src/hub/participant.js";
@@ -142,6 +142,8 @@ program
 
 interface StartOptions {
   cwd: string;
+  hybrid?: boolean;
+  hybridAs?: string;
   human?: string;
   roomFile?: string;
   git: boolean;
@@ -161,6 +163,8 @@ interface StartOptions {
 
 function roomOptions(cmd: Command): Command {
   return cmd
+    .option("--hybrid", "let room join and MCP participants read and post to this native conversation for this run")
+    .option("--hybrid-as <name>", "enable hybrid access under a distinct join name")
     .option("--cwd <dir>", "working directory the seats share", process.cwd())
     .option("--human <name>", "your name in the transcript (default: yours from the menu, else Corina)")
     .option("--room-file <file>", "TOML with seats, modes, roles, and policy")
@@ -251,6 +255,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   const found = findMcpServers({ cwd });
   const base = {
     name,
+    hybrid: opts.hybridAs ?? (opts.hybrid ? name : undefined),
     cwd,
     managed: managedId ? { id: managedId } : undefined,
     seats,
@@ -269,6 +274,10 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     landCheck: opts.landCheck ?? (opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)).landCheck : undefined),
   };
   const moderator = opts.moderator ?? saved.moderator ?? "auto";
+  const resumeHint = (room: Room) => {
+    const flag = opts.hybridAs ? ` --hybrid-as ${opts.hybridAs}` : opts.hybrid ? " --hybrid" : "";
+    console.log(`Resume with: room resume ${room.id}${flag}`);
+  };
   const remember = (room: Room) => {
     // Defaults never overwrite saved room choices, but an explicit resume
     // flag should take effect before accepting the first message.
@@ -301,7 +310,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     } finally {
       await ready.catch(() => undefined);
       await room.stop();
-      if (started) console.log(`Resume with: room resume ${room.id}`);
+      if (started) resumeHint(room);
     }
     return;
   }
@@ -322,7 +331,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   } finally {
     rl.close();
     await room.stop();
-    if (started) console.log(`Resume with: room resume ${room.id}`);
+    if (started) resumeHint(room);
   }
 }
 
@@ -542,6 +551,7 @@ roomOptions(
   }
   const name = opts.name ?? freshManagedName(cwd);
   const seats = lineup(names, opts.roomFile, [], cwd);
+  if (opts.hybrid || opts.hybridAs !== undefined) checkHubBinding(opts.hybridAs ?? name, null);
   const saved = createManagedRoom(cwd, name);
   if (!opts.name && name !== "main") console.error(`room: opening a new room, "${name}" (room resume <id> continues an old one)`);
   await runRoom(name, seats, opts, undefined, saved.id);

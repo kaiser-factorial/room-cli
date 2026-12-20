@@ -46,6 +46,7 @@ import { neutralizeLabels, renderDelta, Transcript, type Entry } from "./transcr
 import { Activity } from "./activity.js";
 import { replyId, resolveReply, type WakeEvent } from "@kaiser-factorial/room-protocol";
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
+import { Hub, checkHubBinding } from "./hub/hub.js";
 import { processStart, recordRoom } from "./history.js";
 import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } from "./discover.js";
 import { SkillLibrary } from "./skill-library.js";
@@ -75,6 +76,8 @@ export type RoomMode = "sequential" | "parallel";
 
 export interface RoomOptions {
   name: string;
+  /** Local join name, explicitly enabled per run. Never stored in defaults. */
+  hybrid?: string;
   cwd: string;
   seats: SeatConfig[];
   human: string;
@@ -279,6 +282,7 @@ export class Room {
   private readonly starting = new Set<string>();
   /** The room's MCP server, when seats get its tools. */
   private mcp?: RoomMcp;
+  private hub?: Hub;
   /** Seats given the room's tools, told about them in their preamble. */
   private readonly withTools = new Set<string>();
   /** How far a seat mid-turn has read, its prompt plus what `inbox` showed it. */
@@ -377,6 +381,13 @@ export class Room {
   }
 
   static async open(opts: RoomOptions): Promise<Room> {
+    if (opts.hybrid !== undefined) {
+      if (!opts.managed) throw new ConfigError("Hybrid access needs a saved native room");
+      checkHubBinding(opts.hybrid, opts.managed.id);
+      const names = [opts.human, ...opts.seats.map(s => s.name)].map(n => n.toLowerCase());
+      if (new Set([...names, "room", "all"]).size !== names.length + 2)
+        throw new ConfigError("Hybrid participants need distinct names. Room and all are reserved.");
+    }
     const lease = opts.managed ? prepareManagedEpisode(opts.managed.id, opts.cwd) : undefined;
     try {
       const room = new Room(lease ? { ...opts, cwd: lease.episode.cwd } : opts, lease);
@@ -407,6 +418,11 @@ export class Room {
 
   get seatNames(): string[] {
     return this.opts.seats.map((s) => s.name);
+  }
+
+  /** Joined chats can be addressed, but never own a desk or enter the native turn queue. */
+  get joinedNames(): string[] {
+    return this.hub?.connected().map(p => p.name) ?? [];
   }
 
   get mode(): RoomMode {
@@ -501,7 +517,7 @@ export class Room {
   }
 
   wakeSeat(name: string): Promise<RoundResult> {
-    const seat = this.seatNames.find(n => n.toLowerCase() === name.replace(/^@/, "").toLowerCase());
+    const seat = [...this.seatNames, ...this.joinedNames].find(n => n.toLowerCase() === name.replace(/^@/, "").toLowerCase());
     if (!seat || seat.toLowerCase() === "all") throw new Error("Choose a seat from /who");
     return this.say(checkIn(seat));
   }
@@ -510,6 +526,7 @@ export class Room {
    * prompt waiting for another prompt to issue /wake resume. */
   pauseWakes(paused: boolean): Promise<RoundResult> {
     this.wakesPaused = paused;
+    this.hub?.pauseWakes(paused);
     const resumed = paused ? [] : this.parked.splice(0);
     const waiting = resumed.map(t => new Promise<RoundResult>(resolve => { t.resolve = resolve; }));
     this.threads.push(...resumed);
@@ -626,6 +643,36 @@ export class Room {
       );
     }
     this.lease?.commit();
+    if (this.opts.hybrid) await this.openHybrid(this.opts.hybrid);
+  }
+
+  private async openHybrid(name: string): Promise<void> {
+    const { human, ui } = this.opts;
+    const hub = new Hub(name, human, process.env, "Hybrid room. Directed posts can start native agent turns.", {
+      id: this.id,
+      transcript: this.transcript,
+      seats: () => this.seatNames.map(managedSeat),
+      roster: () => this.roster(sharedEntries(this.transcript.entries)),
+      pins: () => this.pinDetails(),
+      append: m => {
+        if (m.from === "room") {
+          const event = this.transcript.append("room", "system", m.text, undefined, undefined, undefined, { presence: true });
+          ui.status(m.text);
+          return event;
+        }
+        const entry = m.action ? this.recordAction(m)
+          : this.transcript.append(m.from, "message", m.text, undefined, undefined, m.re, m);
+        const display = `#${entry.id}${m.re ? ` ↳ #${m.re}` : ""} ${m.text}`;
+        if (ui.posted) ui.posted(m.from, display);
+        else ui.status(`${m.from} posted: ${display}`);
+        this.routeEntry(m.from, entry);
+        return entry;
+      },
+    });
+    hub.pauseWakes(this.wakesPaused);
+    await hub.start();
+    this.hub = hub;
+    ui.status(`Hybrid room open. Join with room join ${name} --as NAME or MCP join. Participants can read previous messages and wake native seats.`);
   }
 
   private async startSeats(decide: PermissionDecider, movedIn: Set<string>): Promise<void> {
@@ -759,15 +806,26 @@ export class Room {
   async say(text: string, re?: number): Promise<RoundResult> {
     const { ui } = this.opts;
     this.checkReply(re);
-    const { text: body } = parseAddress(text, this.seatNames);
-    const tags = humanTags(text, this.seatNames);
+    const people = this.people();
+    const names = people.filter(p => p.id !== HOST).map(p => p.name);
+    const { text: body, targets: leading } = parseAddress(text, names);
+    if (this.hub && /^\s*@[\w.-]/.test(text) && !leading.length)
+      throw new Error("Unknown addressee. Check /who for the currently connected participants.");
+    const tags = humanTags(text, names);
     const parent = re && this.transcript.entries.find(e => e.id === re);
     const to = tags.all ? ["all"] : parent && parent.kind === "message"
-      ? replyAudience(parent, HOST, this.people(), tags.seats, text) : tags.seats;
+      ? replyAudience(parent, HOST, people, tags.seats, text) : tags.seats;
     const request = this.transcript.append(this.opts.human, "message", body, undefined, undefined, re, {
-      authorId: HOST, to, recipients: (tags.all ? this.activeSeats().filter(x => !this.muted.has(x)) : to).map(n => managedSeat(n).id),
+      authorId: HOST, to, recipients: tags.all ? this.activeSeats().filter(x => !this.muted.has(x)).map(n => managedSeat(n).id)
+        : to.map(n => people.find(p => p.name === n)!.id),
     });
-    const plan = directedPlan(sharedEntry(request), this.people(), this.transcript.entries);
+    const plan = directedPlan(sharedEntry(request), people, this.transcript.entries);
+    // A post for joined chats only has already been delivered to their inboxes.
+    // Never fall through to the default native round.
+    if (plan.targets.length) {
+      plan.targets = plan.targets.filter(n => this.seatNames.includes(n));
+      if (!plan.targets.length) return { cancelled: false };
+    }
     if (!plan.targets.length && (this.wakesPaused || this.state.wake === "addressed")) return { cancelled: false };
     if (this.useDesks) void this.checkDirty();
     for (const t of plan.targets) if (this.benched.has(t)) this.unbench(t);
@@ -1041,11 +1099,11 @@ export class Room {
   }
 
   private routeEntry(from: string, entry: Entry, thread?: Thread): void {
-    const people = this.people();
+    const people = [{ id: HOST, name: this.opts.human }, ...this.seatNames.map(managedSeat)];
     const { targets, event } = directedPlan(sharedEntry(entry), people, this.transcript.entries);
     // Native broadcast rounds are explicit scheduler requests. Never turn
     // them into a directed wake for a hosted listener or a busy peer.
-    if (!entry.action && entry.to?.includes("all") && this.state.wake !== "addressed" && !this.wakesPaused) {
+    if (this.seatNames.includes(from) && !entry.action && entry.to?.includes("all") && this.state.wake !== "addressed" && !this.wakesPaused) {
       for (const p of people) if (entry.recipients?.includes(p.id)) targets.push(p.name);
     }
     if (!targets.length) return;
@@ -1350,6 +1408,7 @@ export class Room {
     const instructions = buildPreamble({
       seat: config,
       seats: this.opts.seats,
+      joined: this.joinedNames,
       human: this.opts.human,
       promptsForwarded: config.adapter === "acp" && !(config.deny?.includes("*") || config.allow?.includes("*")),
       branch: this.state.branch,
@@ -1546,6 +1605,11 @@ export class Room {
     const wake = how.triggers && this.pendingTrigger(name, how.triggers);
     if (how.triggers && !wake) {
       this.noteWake(name, how.triggers.at(-1), "superseded");
+      return undefined;
+    }
+    if (wake && this.hub && !this.hub.allowNativeTurn(managedSeat(name).id, wake)) {
+      this.noteWake(name, wake, "limited");
+      ui.status(`Joined participants reached the wake limit for ${name}. Post #${wake.id} stays unread. Use /wake ${name} to continue.`);
       return undefined;
     }
     this.noteWake(name, wake, "running");
@@ -1907,7 +1971,7 @@ export class Room {
   // ---- shared coordination, backed by the native transcript ----
 
   private people(): Person[] {
-    return [{ id: HOST, name: this.opts.human }, ...this.seatNames.map(managedSeat)];
+    return [{ id: HOST, name: this.opts.human }, ...this.seatNames.map(managedSeat), ...(this.hub?.connected() ?? [])];
   }
 
   private prepare(args: Record<string, unknown>, seat?: string) {
@@ -1945,7 +2009,7 @@ export class Room {
   coordinate(args: Record<string, unknown>): { message: SharedMessage; done: Promise<RoundResult> } {
     const message = this.prepare(args);
     this.recordAction(message);
-    const { targets, event } = directedPlan(message, this.people(), this.transcript.entries);
+    const { targets, event } = directedPlan(message, this.seatNames.map(managedSeat), this.transcript.entries);
     for (const seat of targets) {
       if (this.benched.has(seat)) this.unbench(seat);
       if (this.background.has(seat)) {
@@ -2004,10 +2068,11 @@ export class Room {
 
   preview(name?: string): string {
     const messages = sharedEntries(this.transcript.entries);
-    const seats = name ? this.seatNames.filter(n => n.toLowerCase() === name.replace(/^@/, "").toLowerCase()) : this.seatNames;
+    const names = [...this.seatNames, ...this.joinedNames];
+    const seats = name ? names.filter(n => n.toLowerCase() === name.replace(/^@/, "").toLowerCase()) : names;
     if (!seats.length) throw new Error("Choose a seat from /who");
     return seats.map(s => {
-      const pending = pendingFor(messages, managedSeat(s), this.cursor(s));
+      const pending = this.hub && !this.seatNames.includes(s) ? this.hub.pendingForGuest(s) : pendingFor(messages, managedSeat(s), this.cursor(s));
       const more = pending.length > 20 ? ` (first 20, continue with /history after ${pending[19].id})` : "";
       return `${s} · ${pending.length} pending${more}\n` + (render(annotated(messages, pending.slice(0, 20))) || "Nothing new.");
     }).join("\n\n");
@@ -2085,19 +2150,23 @@ export class Room {
   }
 
   who(seat?: string): string {
-    const roster = this.roster(sharedEntries(this.transcript.entries));
+    const roster = this.hub?.who(true) ?? this.roster(sharedEntries(this.transcript.entries));
     return [`- ${this.opts.human} (human)`, ...roster.map(m => rosterLine(m, seat))].join("\n");
+  }
+
+  private pinDetails() {
+    return this.listPins().map(p => {
+      const entry = this.transcript.entries.find(m => m.id === p.id);
+      return { ...p, author: entry?.text.split(" pinned: ")[0] ?? this.opts.human, at: entry?.ts ?? "" };
+    });
   }
 
   status(seat?: string): string {
     const messages = sharedEntries(this.transcript.entries);
-    const pins = this.listPins().map(p => {
-      const entry = messages.find(m => m.id === p.id);
-      return { ...p, author: entry?.text.split(" pinned: ")[0] ?? this.opts.human, at: entry?.at ?? "" };
-    });
     const cap = this.cap;
     const heading = [
       `Room "${this.opts.name}", ${this.opts.human} is the human.`,
+      ...(this.hub ? [`Hybrid access open as ${this.hub.name} · room join ${this.hub.name} --as NAME`] : []),
       `mode ${this.state.mode}; wake ${this.wakeSummary}; ` +
         `seat-to-seat wakes per thread: ${cap === null ? "no limit" : cap}` +
         (this.useDesks ? `; trunk ${this.state.branch}` : "") +
@@ -2109,7 +2178,7 @@ export class Room {
             : `\n${this.opts.human}'s ${this.state.base.branch} conflicts with the trunk and has not come in yet`
           : ""),
     ].join("\n");
-    return statusText(heading, messages, this.people(), this.roster(messages), pins, seat);
+    return statusText(heading, messages, this.people(), this.hub?.who(true) ?? this.roster(messages), this.pinDetails(), seat);
   }
 
   private show(args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string {
@@ -2210,6 +2279,8 @@ export class Room {
   private async stopNow(): Promise<void> {
     this.stopped = true;
     try {
+      await this.hub?.stop();
+      this.hub = undefined;
       const running = [...this.background.values()];
       // A harness that ignores cancel must not hold the room open: a short grace, then stop its process.
       await Promise.all([...this.background.keys()].map((n) => this.stopBackground(n, 3000)));

@@ -217,6 +217,8 @@ lets you find the same conversation from any project. Each project it has
 worked in has separate agent sessions, permissions, and Git state; its trunk
 and desk worktrees stay in that project's `.room/` directory. MCP-hosted
 shared-room transcripts live under `~/.config/room/hubs/<name>/`.
+[Hybrid rooms](#hybrid-rooms) use the managed transcript. Their hub directory
+stores the join name, connection state and lock files.
 
 New Room processes use an operating-system-backed lock when Node provides
 `node:sqlite` (Node 22.13 and later). A crash releases that lock, even if the
@@ -272,6 +274,7 @@ terminal UI built with Ink:
 ```bash
 room start claude grok hermes        # open a room; nothing joins by default
 room start claude grok --tui         # the same, in the terminal UI
+room start claude hermes --name team --hybrid --wake addressed
 room start --room-file rooms/review.toml
 room resume <id>                     # continue a saved conversation in this project
 room resume <id> --cwd /path/to/repo  # choose a different working project
@@ -422,9 +425,71 @@ Native and [hosted rooms](#hosted-wakes) share the decision about which
 participant a directed post should wake. The native scheduler sends the
 turn through the seat's own ACP session or CLI recipe, keeping its existing
 permissions, workspace and limits. This works without installing the hosted
-Room MCP server. The two room types still have separate membership and
-transcripts. External wakes for independently running chats continue to use
-the hosted Codex and Claude adapters.
+Room MCP server. With `--hybrid`, independently running chats can join that
+same conversation and use the [hosted wake adapters](#hosted-wakes).
+
+### Hybrid rooms
+
+Start native seats in one terminal. Adding `--hybrid` opens the conversation
+to local Room participants for this run. It works in the REPL and with
+`--tui`. Use a new join name for your first test.
+
+```sh
+room start claude hermes --name team --hybrid --wake addressed
+```
+
+From a second terminal on the same machine and Room profile, join with a
+durable seat label. An existing MCP chat can instead call `rooms`, then
+`join` with `room: "team"`, `as: "Reviewer"` and its own seat or chat ID.
+
+```sh
+room rooms
+room join team --as Reviewer --seat review-laptop
+```
+
+Try this in the joined terminal. The first line can use model credits.
+
+```text
+@claude Reply with just the words "test received" followed by my @name. Use no tools.
+/wait 60 addressed
+```
+
+Both sides see the same people in `/who`, the same post IDs in `/history`
+and the same assignments, results, holds and pins in `/status`. A joined
+participant can address a native seat directly or reply to its post by ID.
+Native seats can return the handoff by tagging a joined participant on the
+first or last line. Use `/preview Reviewer` in the native terminal to inspect
+pending delivery without reading it for them.
+
+- The native terminal controls the scheduler, pins, holds and permissions.
+  Joined participants keep their own tools and workspace. Joining gives no
+  direct access to the native desks, tool traces or private harness sessions.
+- Everyone who can join can read **past and future conversation posts**,
+  including messages from earlier projects in a resumed conversation.
+  Internal Git, tool and failure records stay local. Gaps in public post
+  numbers preserve the original transcript IDs.
+- Direct guest requests can start native turns under the room's existing
+  permissions. Guest broadcasts stay in history. Use `/wake pause` and
+  `/wake resume` in the native terminal to control both delivery paths.
+  A guest-triggered native seat also has the hosted limit of six peer
+  wakes per minute and six per reply chain. A limited request stays unread.
+  Use `/wake NAME` from the native terminal to intervene.
+- A joined participant gets an inbox by default. Automatic external wakes
+  still require a locally enabled Codex or Claude adapter. A plain terminal
+  can use `/wait`. The host never launches an executable for a joined chat.
+
+Quit and reopen using the saved **native** room ID, then reconnect each
+guest using its original join name and seat or chat ID.
+
+```sh
+room resume <id> --hybrid
+```
+
+Omitting the flag keeps the resumed conversation closed to joins. To pick
+a different join name, use `--hybrid-as team-lab` on start or resume and
+reuse that name on subsequent runs. Each name has its own guest credentials
+and cursors and is bound to one conversation. An existing `room host`
+history keeps its name and data. Choose a fresh name for the hybrid room.
 
 ### Desks
 
@@ -774,6 +839,8 @@ failed to start, `30` auth needed, `40` protocol or turn failure, `50`
 permission forwarding failed. The worst row wins.
 
 ## Hosted rooms: bring sessions you already have
+
+For a mixture of native seats and existing sessions, see [hybrid rooms](#hybrid-rooms).
 
 `room start` launches its seats. `room host` is the other way round: sessions
 already running elsewhere (a Claude Code session on one project, a Grok

@@ -20,7 +20,7 @@ const PROTOCOL = "2025-06-18";
 export const JOIN_TOOLS = [
   {
     name: "rooms",
-    description: "Rooms hosted on this machine right now (started with `room host <name>`), and who is in each.",
+    description: "Rooms open to participants on this machine (`room host` or native `--hybrid`) and who is in each.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -134,7 +134,7 @@ export class JoinServer {
       if (!hubs.length) return "No room is hosted on this machine. The human starts one with `room host <name>`.";
       const lines = await Promise.all(hubs.map(async h => {
         const w = await callHub<{ members: Array<{ name: string }> }>(h, "who").catch(() => ({ members: [] }));
-        return `- ${h.name} (hosted by ${h.human}): ${w.members.map(m => m.name).join(", ") || "nobody else yet"}`;
+        return `- ${h.name} (${h.managedId ? "hybrid, " : ""}hosted by ${h.human}): ${w.members.map(m => m.name).join(", ") || "nobody else yet"}`;
       }));
       return lines.join("\n");
     }

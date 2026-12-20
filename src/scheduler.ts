@@ -65,14 +65,23 @@ export function parseAddress(text: string, seats: string[]): { targets: string[]
   const targets: string[] = [];
   let rest = text.trimStart();
   for (;;) {
-    const m = /^@([\w-]+)!?[,:]?\s*/.exec(rest);
+    const m = /^@([\w.-]+)!?[,:]?\s*/.exec(rest);
     if (!m) break;
-    const seat = m[1].toLowerCase() === "all" ? "all" : seats.find((s) => s.toLowerCase() === m[1].toLowerCase());
+    const seat = address(m[1], seats);
     if (!seat) break;
     if (!targets.includes(seat)) targets.push(seat);
     rest = rest.slice(m[0].length);
   }
   return { targets, text: targets.length ? rest : text };
+}
+
+/** Hosted names may contain dots. Never route @dev.mac to a native dev. */
+function address(raw: string, seats: string[]): string | undefined {
+  const key = raw.toLowerCase();
+  const exact = seats.find(s => s.toLowerCase() === key);
+  if (exact) return exact;
+  const name = key.replace(/\.+$/, "");
+  return name === "all" ? "all" : seats.find(s => s.toLowerCase() === name);
 }
 
 /**
@@ -83,14 +92,14 @@ export function parseAddress(text: string, seats: string[]): { targets: string[]
 export function humanTags(text: string, seats: string[]): { seats: string[]; all: boolean; urgent: string[] } {
   const stripped = text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
   const out = { seats: [] as string[], all: false, urgent: [] as string[] };
-  const re = /(?:^|[\s(,;:>"'*_])@([\w-]+)(!?)/g;
+  const re = /(?:^|[\s(,;:>"'*_])@([\w.-]+)(!?)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(stripped))) {
-    if (m[1].toLowerCase() === "all") {
+    const seat = address(m[1], seats);
+    if (seat === "all") {
       out.all = true;
       continue;
     }
-    const seat = seats.find((s) => s.toLowerCase() === m![1].toLowerCase());
     if (!seat) continue;
     if (!out.seats.includes(seat)) out.seats.push(seat);
     if (m[2] && !out.urgent.includes(seat)) out.urgent.push(seat);

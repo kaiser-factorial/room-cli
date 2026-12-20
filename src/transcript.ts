@@ -21,6 +21,8 @@ export interface Entry extends Routing {
   /** Seat name, the human's name, or "room" for system and commit entries. */
   from: string;
   kind: EntryKind;
+  /** A join or leave event visible to participants. Other system entries stay local. */
+  presence?: boolean;
   text: string;
   /** Id of the entry this message is replying to, when given with /re. */
   re?: number;
@@ -34,6 +36,12 @@ export interface Entry extends Routing {
 
 export class Transcript {
   readonly entries: Entry[] = [];
+  private readonly observers = new Set<(entry: Entry) => void>();
+
+  onAppend(observer: (entry: Entry) => void): () => void {
+    this.observers.add(observer);
+    return () => this.observers.delete(observer);
+  }
   /** Lines that did not parse on open, e.g. a torn last line after a crash. */
   skipped = 0;
 
@@ -68,17 +76,19 @@ export class Transcript {
     return this.entries.length ? this.entries[this.entries.length - 1].id : 0;
   }
 
-  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"], contextId?: string, re?: number, routing?: Routing): Entry {
+  append(from: string, kind: EntryKind, text: string, steps?: Entry["steps"], contextId?: string, re?: number, routing?: Routing & { presence?: boolean }): Entry {
     const entry: Entry = { id: this.last + 1, ts: new Date().toISOString(), from, kind, text };
     if (routing) {
       const { authorId, recipients, to, action } = routing;
       Object.assign(entry, { authorId, recipients, to, action });
+      if (routing.presence && kind === "system" && from === "room") entry.presence = true;
     }
     if (re !== undefined) entry.re = re;
     if (steps?.items.some((i) => "tool" in i)) entry.steps = steps;
     if (contextId) entry.contextId = contextId;
     appendFileSync(this.path, JSON.stringify(entry) + "\n", { mode: 0o600 });
     this.entries.push(entry);
+    for (const observer of this.observers) observer(entry);
     return entry;
   }
 

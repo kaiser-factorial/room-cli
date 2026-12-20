@@ -40,7 +40,7 @@ export class TerminalNames {
       /^(?:Joined|Resumed|Rejoined) [\w.-]+ as ([\w.-]+)/gm,
     ];
     for (const pattern of labels) for (const m of text.matchAll(pattern)) this.add(m[1]);
-    for (const m of text.matchAll(/^- [\w.-]+ \(hosted by ([\w.-]+)\): (.+)$/gm)) {
+    for (const m of text.matchAll(/^- [\w.-]+ \((?:hybrid, )?hosted by ([\w.-]+)\): (.+)$/gm)) {
       this.add(m[1]);
       if (m[2] !== "nobody else yet") for (const seat of m[2].split(", ")) this.add(seat);
     }

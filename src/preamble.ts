@@ -30,6 +30,7 @@ export const LAND = "[land]";
 export interface PreambleOptions {
   seat: SeatConfig;
   seats: SeatConfig[];
+  joined?: string[];
   human: string;
   /** Whether this seat's permission prompts reach the human. */
   promptsForwarded: boolean;
@@ -62,6 +63,7 @@ export function rolePrompt(roleId: string | undefined, name: string): string | u
 export function buildPreamble(o: PreambleOptions): string {
   const others = o.seats.filter((s) => s.name !== o.seat.name);
   const roster = [
+    ...(o.joined ?? []).map(name => `- ${name}: joined from another session. Use @${name} to request a reply. They manage their own tools and may read later.`),
     ...others.map((s) => `- ${s.name}: ${s.command}${s.model ? ` (${s.model})` : ""}${s.role ? `, role ${s.role}` : ""}`),
     `- ${o.human}: the human. Reads everything and can answer your permission prompts.`,
   ].join("\n");

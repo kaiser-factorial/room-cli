@@ -20,6 +20,8 @@ import type { WakeEvent } from "@kaiser-factorial/room-protocol";
 
 import { HOST, actionMessage, activeHolds, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "../coordination/model.js";
 import { replyAudience } from "../coordination/wake.js";
+import { sharedEntry } from "../coordination/managed.js";
+import type { Entry, Transcript } from "../transcript.js";
 import { addressedTo, createMessage, tagsIn, readMessage, replyId } from "@kaiser-factorial/room-protocol";
 import { annotated, historyPage, short, type HistoryPage as HubHistoryPage } from "../coordination/history.js";
 export type { HubMessage, HubHistoryPage };
@@ -44,6 +46,7 @@ export interface HostedSummary {
 }
 
 export interface HubInfo {
+  managedId?: string;
   name: string;
   port: number;
   key: string;
@@ -106,6 +109,34 @@ const ownerFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), n
 const reclaimFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "owner.reclaim.json");
 const MAX_PINS = 20;
 const MAX_PIN_CHARS = 500;
+
+/** The native scheduler owns writes, IDs, permissions and project state.
+ * The hub owns only connections and its in-memory view of public entries. */
+export interface NativeSource {
+  id: string;
+  transcript: Transcript;
+  seats(): Person[];
+  roster(): RosterEntry[];
+  pins(): HubPin[];
+  append(message: HubMessage): Entry;
+}
+
+const visible = (entry: Entry) => entry.kind === "message" || entry.presence === true;
+
+/** Never let credentials or cursors for one conversation address another.
+ * Check again under the host ownership lock, even after a CLI preflight. */
+export function checkHubBinding(name: string, managedId?: string | null, env = process.env): void {
+  if (!safeName(name)) throw new Error(`Invalid join name "${name}". Use letters, digits, . _ or -`);
+  const meta = metaFile(name, env);
+  const saved = existsSync(meta) ? JSON.parse(readFileSync(meta, "utf8")) as { managedId?: string } : undefined;
+  if (saved?.managedId && saved.managedId !== managedId) {
+    throw new Error(`Join name "${name}" belongs to a hybrid room. Use room resume ${saved.managedId} --hybrid-as ${name} or choose another name.`);
+  }
+  if (managedId !== undefined && (existsSync(hubLog(name, env)) || existsSync(pinsFile(name, env)) ||
+      (!saved?.managedId && (saved || existsSync(join(hubsDir(env), name, "seats.json")) || existsSync(hubFile(name, env)))))) {
+    throw new Error(`"${name}" already belongs to a hosted room. Choose --hybrid-as with a different name.`);
+  }
+}
 
 interface Owner { pid: number; stamp?: string; token: string; lockKind?: "sqlite" }
 
@@ -170,7 +201,11 @@ export function listSavedHubs(env: NodeJS.ProcessEnv = process.env): HostedSumma
   return [...names].map((name) => {
     const info = readHubFile(name, env);
     let savedHuman: string | undefined;
-    try { savedHuman = (JSON.parse(readFileSync(metaFile(name, env), "utf8")) as { human?: string }).human; }
+    try {
+      const meta = JSON.parse(readFileSync(metaFile(name, env), "utf8"));
+      if (meta.managedId) return undefined; // Already listed with its native conversation.
+      savedHuman = meta.human;
+    }
     catch { /* older rooms have no metadata */ }
     const live = Boolean(info && liveHub(info, env));
     const log = hubLog(name, env);
@@ -186,7 +221,7 @@ export function listSavedHubs(env: NodeJS.ProcessEnv = process.env): HostedSumma
       count: messages.length,
       last: messages.filter((m) => m.from !== "room").at(-1)?.text.replace(/\s+/g, " ").slice(0, 120),
     };
-  }).sort((a, b) => b.updated.getTime() - a.updated.getTime());
+  }).filter(x => x !== undefined).sort((a, b) => b.updated.getTime() - a.updated.getTime());
 }
 
 /** Past rooms checks the keyed endpoint, so PID reuse or unavailable `ps` cannot mislabel a live host. */
@@ -233,12 +268,15 @@ export function readHostedPins(name: string, env: NodeJS.ProcessEnv = process.en
 
 export class Hub {
   readonly messages: HubMessage[] = [];
-  readonly pins: HubPin[] = [];
+  private readonly hostedPins: HubPin[] = [];
+  get pins(): HubPin[] { return this.native?.pins() ?? this.hostedPins; }
+  private unobserve?: () => void;
   private readonly members = new Map<string, Member>();
   private readonly seats = new Map<string, Member>();
   private readonly waiters = new Set<() => void>();
   private readonly activeWaiters = new Set<string>();
   private readonly watching = new Set<string>();
+  private readonly nativeClaims = new Map<string, WakeLog>();
   private wakesPaused = false;
   private readonly listeners = new Set<(m: HubMessage) => void>();
   private server?: Server;
@@ -252,15 +290,18 @@ export class Hub {
     readonly human: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
     readonly topic?: string,
+    private readonly native?: NativeSource,
   ) {
     if (!safeName(name)) throw new Error(`a room name is letters, digits, . _ -, except . or .. (got "${name}")`);
     this.dir = join(hubsDir(env), name);
-    this.messages.push(...readHostedTranscript(name, env));
-    this.pins.push(...readHostedPins(name, env));
+    if (!native) {
+      this.messages.push(...readHostedTranscript(name, env));
+      this.pins.push(...readHostedPins(name, env));
+    }
   }
 
   get lastId(): number {
-    return this.messages.at(-1)?.id ?? 0;
+    return this.native?.transcript.last ?? this.messages.at(-1)?.id ?? 0;
   }
 
   onMessage(f: (m: HubMessage) => void): () => void {
@@ -269,7 +310,27 @@ export class Hub {
   }
 
   private people(): Person[] {
-    return [{ id: HOST, name: this.human }, ...[...this.members.values()].map(({ id, name }) => ({ id, name }))];
+    return [{ id: HOST, name: this.human }, ...(this.native?.seats() ?? []), ...this.connected()];
+  }
+
+  connected(): Person[] {
+    return [...this.members.values()].map(({ id, name }) => ({ id, name }));
+  }
+
+  pendingForGuest(name: string): HubMessage[] {
+    const member = [...this.members.values()].find(m => m.name === name);
+    return member ? this.after(member).filter(m => m.from !== "room") : [];
+  }
+
+  /** A peer can come back via a new HTTP post after the native round has
+   * finished. Keep the hosted anti-loop limits across those round boundaries.
+   * Charge only a turn that survived coalescing and cursor checks. */
+  allowNativeTurn(recipient: string, event: WakeEvent): boolean {
+    const author = this.messages.findLast(m => m.id === event.id)?.authorId;
+    if (!author || author === HOST || author.startsWith("managed:")) return true;
+    const claim = claimWake({ id: recipient, cursor: 0, wakeLog: this.nativeClaims.get(recipient) }, this.messages, event);
+    this.nativeClaims.set(recipient, claim);
+    return claim.outcome === "claimed";
   }
 
   private saveSeats(): void {
@@ -310,7 +371,7 @@ export class Hub {
     if (includeOffline) for (const m of this.seats.values()) {
       if (m.durable && ![...this.members.values()].includes(m)) out.push(roster(m));
     }
-    return out;
+    return this.native ? [...this.native.roster(), ...out] : out;
   }
 
   join(as: string, o: { harness?: string; role?: string; history?: number; credential?: string; takeover?: boolean; durable?: boolean; after?: number; lease?: string; wake?: unknown } = {}): JoinReply {
@@ -350,7 +411,8 @@ export class Hub {
       }
     }
     if (active) this.members.delete(active[0]);
-    this.system(`${name} ${resumed ? "resumed" : "joined"}${o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
+    // A harness label is user input. Never embed it in a trusted native system line.
+    this.system(`${name} ${resumed ? "resumed" : "joined"}${!this.native && o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
     if (!resumed) m.cursor = this.lastId;
     this.members.set(token, m);
     return { token, name, history: recent, pins: [...this.pins], topic: this.topic, cursor: m.cursor, lastId: this.lastId, resumed, holds: this.activeHolds(), lease, wakeVersion: 1 };
@@ -374,12 +436,17 @@ export class Hub {
 
   private publish(msg: HubMessage): HubMessage {
     this.assertOwned();
+    if (this.native) return sharedEntry(this.native.append(msg));
     this.ensurePrivateDir();
     appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n", { mode: 0o600 });
+    this.accept(msg);
+    return msg;
+  }
+
+  private accept(msg: HubMessage): void {
     this.messages.push(msg);
     for (const f of this.listeners) f(msg);
     for (const w of [...this.waiters]) w();
-    return msg;
   }
 
   post(from: string, text: string, re?: number): HubMessage {
@@ -413,6 +480,7 @@ export class Hub {
 
   /** Human-owned context notes. Removing a pin does not erase its transcript entry. */
   pin(text: string): HubPin {
+    if (this.native) throw new Error("Use the native terminal to pin notes");
     if (!text.trim()) throw new Error("nothing to pin");
     if (text.trim().length > MAX_PIN_CHARS) throw new Error(`pin text is limited to ${MAX_PIN_CHARS} characters`);
     if (this.pins.length >= MAX_PINS) throw new Error(`a room has at most ${MAX_PINS} active pins; remove one first`);
@@ -424,6 +492,7 @@ export class Hub {
   }
 
   unpin(id: number): boolean {
+    if (this.native) throw new Error("Use the native terminal to remove pins");
     this.assertOwned();
     const at = this.pins.findIndex((p) => p.id === id);
     if (at < 0) return false;
@@ -434,7 +503,7 @@ export class Hub {
 
   history(o: { before?: number; after?: number; limit?: number; thread?: number; reader?: Member; through?: number } = {}): HubHistoryPage {
     const unread = o.reader && this.after(o.reader).filter(m => m.from !== "room" && m.id <= (o.through ?? this.lastId));
-    return historyPage(this.messages, o, unread);
+    return { ...historyPage(this.messages, o, unread), lastId: this.lastId };
   }
 
   private ensurePrivateDir(): void {
@@ -649,14 +718,24 @@ export class Hub {
       this.publishOwner(owner);
       // The constructor may have run before the previous host finished. State
       // is authoritative only once this process owns the room.
-      this.messages.splice(0, this.messages.length, ...readHostedTranscript(this.name, this.env));
-      this.pins.splice(0, this.pins.length, ...readHostedPins(this.name, this.env));
+      const managedId = this.native?.id;
+      checkHubBinding(this.name, managedId, this.env);
+      this.messages.length = 0;
+      if (this.native) {
+        for (const e of this.native.transcript.entries) if (visible(e)) this.messages.push(sharedEntry(e));
+        this.unobserve = this.native.transcript.onAppend(e => {
+          if (visible(e)) this.accept(sharedEntry(e));
+        });
+      } else {
+        this.messages.push(...readHostedTranscript(this.name, this.env));
+        this.pins.splice(0, this.pins.length, ...readHostedPins(this.name, this.env));
+      }
       this.seats.clear();
       const saved = join(this.dir, "seats.json");
       if (existsSync(saved)) for (const seat of JSON.parse(readFileSync(saved, "utf8")) as Member[]) {
         this.seats.set(seat.id, seat);
       }
-      writeFileSync(metaFile(this.name, this.env), JSON.stringify({ human: this.human }), { mode: 0o600 });
+      writeFileSync(metaFile(this.name, this.env), JSON.stringify({ human: this.human, managedId }), { mode: 0o600 });
       const key = randomBytes(16).toString("hex");
       this.server = createServer((req, res) => void this.handle(req, res, key).catch(() => res.headersSent ? res.end() : send(res, 500, { error: "internal error" })));
       await new Promise<void>((resolve, reject) => {
@@ -665,10 +744,11 @@ export class Hub {
       });
       const addr = this.server.address();
       const port = typeof addr === "object" && addr ? addr.port : 0;
-      this.info = { name: this.name, port, key, pid: process.pid, human: this.human, stamp: owner.stamp, ownerToken: owner.token, topic: this.topic };
+      this.info = { name: this.name, port, key, pid: process.pid, human: this.human, stamp: owner.stamp, ownerToken: owner.token, topic: this.topic, managedId };
       writeFileSync(hubFile(this.name, this.env), JSON.stringify(this.info), { mode: 0o600 });
       return this.info;
     } catch (err) {
+      this.unobserve?.();
       if (this.server?.listening) await new Promise<void>((resolve) => this.server!.close(() => resolve()));
       this.server = undefined;
       this.info = undefined;
@@ -678,6 +758,7 @@ export class Hub {
   }
 
   async stop(): Promise<void> {
+    this.unobserve?.();
     this.members.clear();
     for (const w of [...this.waiters]) w();
     const current = readHubFile(this.name, this.env);

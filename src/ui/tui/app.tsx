@@ -17,6 +17,7 @@ import type { Skill, SkillFilter } from "../../skills.js";
 
 export interface SeatChip {
   name: string;
+  joined?: boolean;
   /** 256-colour index, when the seat has one. */
   colour?: number;
   benched: boolean;
@@ -132,8 +133,8 @@ function StatusBar({ chips, doing, flags, room }: { chips: SeatChip[]; doing: Ma
     <Box marginTop={1} flexWrap="wrap" columnGap={2}>
       <Text dimColor>{room}</Text>
       {chips.map((c) => {
-        const now = c.benched ? "benched" : doing.get(c.name) ?? (c.background ? "working (bg)" : "idle");
-        const busy = now !== "idle" && now !== "benched";
+        const now = c.joined ? "joined" : c.benched ? "benched" : doing.get(c.name) ?? (c.background ? "working (bg)" : "idle");
+        const busy = !c.joined && now !== "idle" && now !== "benched";
         return (
           <Text key={c.name}>
             <Text color={c.benched ? "gray" : colourOf(c)} bold>
