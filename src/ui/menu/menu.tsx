@@ -21,6 +21,7 @@ import { maskKey, type Settings } from "../../settings.js";
 /** The global history has two kinds of rooms with different reopen semantics. */
 export type ManagedPastRoomSummary = {
   kind: "managed";
+  migrated?: boolean;
   id: string;
   name: string;
   cwd: string;
@@ -48,12 +49,13 @@ export type PastRoomSummary = ManagedPastRoomSummary | HostedPastRoomSummary;
 
 export type MenuResult =
   | { action: "start"; settings: Settings }
-  | { action: "resume"; id: string; cwd: string; seats?: string[] }
-  | { action: "host"; name: string; live: boolean }
+  | { action: "resume"; id: string; cwd: string; seats?: string[]; hybrid?: boolean }
+  | { action: "host"; name: string; live?: boolean }
   | { action: "quit" };
 
 export interface MenuContext {
   roster: SeatConfig[];
+  rosterFor?: (cwd: string) => SeatConfig[];
   roles: Array<{ id: string; label: string }>;
   settings: Settings;
   lastSetup?: Settings;
@@ -106,7 +108,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     }
   }, [initialRooms]);
   const [picked, setPicked] = useState<PastRoomSummary | undefined>();
-  const [resumeDraft, setResumeDraft] = useState<{ id: string; cwd: string; missing: string[]; seats: string[] } | undefined>();
+  const [resumeDraft, setResumeDraft] = useState<{ id: string; cwd: string; missing: string[]; seats: string[]; roster: SeatConfig[]; hybrid?: boolean }>();
   const [scroll, setScroll] = useState(0);
 
   const finish = (r: MenuResult) => {
@@ -145,14 +147,20 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     if (missing.length) return setNote(`Seats unavailable in this roster: ${missing.join(", ")}. Choose Configure room to pick available seats.`);
     finish({ action: "start", settings: s });
   };
-  const resumeManaged = (room: ManagedPastRoomSummary, cwd: string) => {
-    // The menu's roster was loaded for its own cwd. A different target's roster
-    // is resolved by the caller, not assumed to match this one.
-    if (cwd !== ctx.cwd) return finish({ action: "resume", id: room.id, cwd });
-    const available = new Set(ctx.roster.map((seat) => seat.name));
+  const resumeManaged = (room: ManagedPastRoomSummary, cwd: string, hybrid?: boolean) => {
+    const target = { id: room.id, cwd, hybrid };
+    const first = room.migrated && !room.seats.length;
+    if (cwd !== ctx.cwd && !first) return finish({ action: "resume", ...target });
+    let roster = ctx.roster;
+    if (cwd !== ctx.cwd) {
+      if (!ctx.rosterFor) return setNote("Open the menu in the target workspace to choose native seats.");
+      try { roster = ctx.rosterFor(cwd); }
+      catch (err) { return setNote((err as Error).message); }
+    }
+    const available = new Set(roster.map((seat) => seat.name));
     const missing = room.seats.filter((seat) => !available.has(seat));
-    if (!missing.length) return finish({ action: "resume", id: room.id, cwd });
-    setResumeDraft({ id: room.id, cwd, missing, seats: room.seats.filter((seat) => available.has(seat)) });
+    if (!first && !missing.length) return finish({ action: "resume", ...target });
+    setResumeDraft({ ...target, roster, missing, seats: room.seats.filter((seat) => available.has(seat)) });
     go("resumeSeats");
   };
   const configure = () => {
@@ -374,16 +382,28 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     if (!rooms.length) body = <Text dimColor>{loadingRooms ? "Loading past rooms…" : "No rooms yet."}</Text>;
   } else if (screen === "room" && picked?.kind === "managed") {
     const managed = picked;
+    const workspaces = [...new Set([ctx.cwd, managed.cwd])];
     title = `${managed.name} (managed room #${managed.id})`;
     body = (
       <Text dimColor>
-        {`${managed.seats.join(", ")} · last workspace ${shortPath(managed.cwd)} · started ${managed.started?.slice(0, 16).replace("T", " ") ?? "?"} · ${humanBytes(managed.bytes)}${managed.desks ? ` · ${managed.desks} desk worktrees on disk` : ""}`}
+        {`${managed.seats.join(", ") || "No native seats yet"} · last workspace ${shortPath(managed.cwd)} · started ${managed.started?.slice(0, 16).replace("T", " ") ?? "?"} · ${humanBytes(managed.bytes)}${managed.desks ? ` · ${managed.desks} desk worktrees on disk` : ""}`}
       </Text>
     );
     rows = [
       { label: "Read transcript", enter: () => (setScroll(Number.MAX_SAFE_INTEGER), setScreen("view")) },
-      { label: `Resume here in ${shortPath(ctx.cwd)}`, enter: () => resumeManaged(managed, ctx.cwd) },
-      ...(managed.cwd === ctx.cwd ? [] : [{ label: `Resume in last workspace ${shortPath(managed.cwd)}`, enter: () => resumeManaged(managed, managed.cwd) }]),
+      ...(managed.migrated ? [
+        ...workspaces.map(cwd => ({
+          label: `Resume hybrid in ${shortPath(cwd)}`,
+          hint: "Joined participants can read the full conversation and address native seats.",
+          enter: () => resumeManaged(managed, cwd, true),
+        })),
+        { label: "Attach or host without starting native seats", enter: () => finish({ action: "host", name: managed.name }) },
+      ] : []),
+      ...workspaces.map(cwd => ({
+        label: managed.migrated ? `Resume without joins in ${shortPath(cwd)}` :
+          cwd === ctx.cwd ? `Resume here in ${shortPath(cwd)}` : `Resume in last workspace ${shortPath(cwd)}`,
+        enter: () => resumeManaged(managed, cwd),
+      })),
       {
         label: managed.archived && !managed.desks ? "Archived" : "Archive: gzip the transcript, remove desk worktrees (branches stay)",
         enter: () =>
@@ -412,9 +432,11 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     ];
   } else if (screen === "resumeSeats" && resumeDraft) {
     title = `Choose seats for ${picked?.name ?? "room"}`;
-    body = <Text dimColor>{`Unavailable in this project's roster: ${resumeDraft.missing.join(", ")}. Pick the seats to use here.`}</Text>;
+    body = <Text dimColor>{resumeDraft.missing.length
+      ? `Unavailable in this project's roster: ${resumeDraft.missing.join(", ")}. Pick the seats to use here.`
+      : "Choose native seats with space. Existing chats reconnect separately."}</Text>;
     rows = [
-      ...ctx.roster.map((seat): Row => ({
+      ...resumeDraft.roster.map((seat): Row => ({
         label: `${resumeDraft.seats.includes(seat.name) ? "[x]" : "[ ]"} ${seat.name}`,
         hint: "space: select or remove",
         space: () => setResumeDraft((draft) => draft && ({
@@ -425,7 +447,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
       {
         label: "Resume with selected seats",
         enter: () => resumeDraft.seats.length
-          ? finish({ action: "resume", id: resumeDraft.id, cwd: resumeDraft.cwd, seats: resumeDraft.seats })
+          ? finish({ action: "resume", id: resumeDraft.id, cwd: resumeDraft.cwd, seats: resumeDraft.seats, hybrid: resumeDraft.hybrid })
           : setNote("Choose at least one available seat to resume this room."),
       },
       { label: "Back", enter: () => go("room") },

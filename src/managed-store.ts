@@ -30,6 +30,8 @@ export interface ManagedRoomRecord {
   updated: string;
   activeEpisodeId?: string;
   episodes: ManagedEpisode[];
+  /** Set only by the explicit conversion of an existing hosted conversation. */
+  hosted?: { human: string; entries: number; migratedAt: string };
 }
 
 export interface ManagedLease {
@@ -48,6 +50,11 @@ const hash = (v: Buffer | string) => createHash("sha256").update(v).digest("hex"
 const randomId = (prefix: string) => `${prefix}-${randomBytes(8).toString("hex")}`;
 
 export function managedRoomsDir(env: NodeJS.ProcessEnv = process.env): string { return join(configDir(env), "rooms"); }
+/** Kept separate from meta.json, which old hosts overwrite on startup. */
+export function hostedBindingPath(name: string, env: NodeJS.ProcessEnv): string {
+  if (!/^[\w.-]+$/.test(name) || name === "." || name === ".." || name === "members") throw new Error("Invalid source room name");
+  return join(configDir(env), "hubs", name, "migration.json");
+}
 export function managedRoomDir(id: string, env: NodeJS.ProcessEnv = process.env): string {
   if (!ID.test(id) || id === "." || id === "..") throw new Error(`invalid managed room id: ${id}`);
   return join(managedRoomsDir(env), id);
@@ -75,7 +82,36 @@ export function readManagedRoom(id: string, env: NodeJS.ProcessEnv = process.env
   if (!existsSync(path)) return undefined;
   const parsed = JSON.parse(readFileSync(path, "utf8")) as ManagedRoomRecord;
   if (parsed.id !== id || !Array.isArray(parsed.episodes)) throw new Error(`invalid managed room manifest: ${path}`);
+  // Publishing the source binding is the single commit point. A crash
+  // between writing the manifest and switching the binding leaves no
+  // second resumable conversation in the room list.
+  if (parsed.hosted) {
+    const path = hostedBindingPath(parsed.name, env);
+    if (!existsSync(path) || JSON.parse(readFileSync(path, "utf8")).managedId !== id) return;
+  }
   return parsed;
+}
+
+/** Reserve a conversation for an offline import. No seat, session, worktree,
+ * permission or previous Git state is created by the migration. */
+export function hostedRecord(cwd: string, name: string, human: string, started: string, entries: number, env: NodeJS.ProcessEnv): ManagedRoomRecord {
+  const here = canonical(cwd);
+  if (!lstatSync(here).isDirectory()) throw new Error("The migration project must be a directory");
+  if (rawManagedRooms(env).some(r => r.name === name && r.episodes.some(e => e.cwd === here)) ||
+      existsSync(join(here, ".room", name, "state.json"))) {
+    throw new Error(`A native room named "${name}" already exists here. Choose another project or resolve the collision first.`);
+  }
+  const id = randomId("room");
+  const episodeId = randomId("ep");
+  const now = new Date().toISOString();
+  return {
+    id, name, started, updated: now, hosted: { human, entries, migratedAt: now },
+    episodes: [{
+      id: episodeId, cwd: here, started: now, updated: now, ready: false, repoIdentity: repoIdentity(here),
+      stateDir: join(managedRoomDir(id, env), "episodes", episodeId),
+      worktreeDir: join(here, ".room", id, episodeId),
+    }],
+  };
 }
 
 /** List canonical global records. Legacy records are imported lazily first. */

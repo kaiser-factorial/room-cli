@@ -39,7 +39,8 @@ export async function runLocalWake(room: string, options: { as: string; chatId: 
       async deliver(event, signal) {
         if (!stillPaired()) return "failed";
         const outcome = await adapter.deliver(event, signal);
-        console.log(`Room #${event.id} · ${outcome}`);
+        const hint = outcome === "resume-warning" ? " · Codex reported a warning. Check /who for a read or reply before retrying." : "";
+        console.log(`Room #${event.id} · ${outcome}${hint}`);
         return outcome;
       },
     }, controller.signal, async () => {

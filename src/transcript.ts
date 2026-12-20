@@ -99,7 +99,7 @@ export class Transcript {
 }
 
 /** A line that looks like a speaker label, e.g. `[Corina]: ...` or `  [room]: ...`. */
-const LABEL_LINE = /^(\s*)(\[[^\]\n]+\]:)/;
+const LABEL_LINE = /^(\s*)((?:#\d+\s+)?\[[^\]\n]+\](?: ↳ #\d+)?:)/;
 
 /**
  * Seats are untrusted participants. A line inside a seat's message that
@@ -123,7 +123,10 @@ export function renderDelta(entries: Entry[], forSeat: string, trusted: string[]
   for (const e of entries) {
     const ownContext = e.from === forSeat && (currentContextId === undefined || e.contextId === currentContextId || (!e.contextId && !includeUnscopedOwn));
     const skipOwn = ownContext && (e.kind === "message" || e.kind === "pass");
-    if ((includeEntryIds || e.action) && !skipOwn) {
+    // Keep ordinary handoffs on one line. Actions and tool sequences need
+    // an explicit header for supersession and multi-part activity.
+    const inline = includeEntryIds && !e.action && !e.steps && !e.activity;
+    if (!inline && (includeEntryIds || e.action) && !skipOwn) {
       const changed = e.action && allEntries && replacement(allEntries, e.id);
       lines.push(`[room]: Transcript entry #${e.id}` + (changed ? ` (superseded by #${changed.id})` : ""));
     }
@@ -150,15 +153,15 @@ export function renderDelta(entries: Entry[], forSeat: string, trusted: string[]
           const parent = resolveReply(e.re, id => allEntries.find(p => p.id === id));
           if (parent) lines.push(`[room]: (↳ re #${e.re} [${parent.from}]: ${parent.text.split("\n")[0].slice(0, 120)})`);
         }
-        lines.push(`[${e.from}]${e.re !== undefined ? ` ↳ #${e.re}` : ""}: ${trusted.includes(e.from) ? e.text : neutralizeLabels(e.text)}`);
+        lines.push(`${inline ? `#${e.id} ` : ""}[${e.from}]${e.re !== undefined ? ` ↳ #${e.re}` : ""}: ${trusted.includes(e.from) ? e.text : neutralizeLabels(e.text)}`);
         break;
       }
       case "pass":
-        lines.push(`[room]: ${e.from} passed.`);
+        lines.push(`[room]: ${inline ? `#${e.id} ` : ""}${e.from} passed.`);
         break;
       case "commit":
       case "system":
-        lines.push(`[room]: ${e.text}`);
+        lines.push(`[room]: ${inline ? `Transcript entry #${e.id} · ` : ""}${e.presence ? neutralizeLabels(e.text) : e.text}`);
         break;
     }
   }

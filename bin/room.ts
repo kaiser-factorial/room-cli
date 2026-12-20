@@ -32,7 +32,8 @@ import { archiveManagedRoom, humanBytes, listManagedSummaries, pruneManagedRooms
 import { createManagedRoom, freshManagedName, managedNameExists, readManagedRoom, resolveManagedRoom } from "../src/managed-store.js";
 import { applySecrets, hasSettings, loadLastSetup, loadSecrets, loadSettings, saveLastSetup, saveOpenRouterKey, saveSettings, type Settings } from "../src/settings.js";
 import { runAttachedHost, runHost } from "../src/hub/host.js";
-import { checkHubBinding, listVerifiedHubs, probeHub, readHubFile, readHostedTranscript } from "../src/hub/hub.js";
+import { checkHubBinding, listVerifiedHubs, migratedRoomId, probeHub, readHubFile, readHostedTranscript } from "../src/hub/hub.js";
+import { migrateHosted } from "../src/hub/migration.js";
 import { JoinServer, runJoinServer } from "../src/hub/join.js";
 import { connections } from "../src/hub/client.js";
 import { runParticipant } from "../src/hub/participant.js";
@@ -357,7 +358,18 @@ async function runSavedRoom(ref: string, names: string[], opts: StartOptions): P
   if (!saved) throw new ConfigError(`no saved room "${ref}" in global history`);
   const episode = saved.episodes.find((e) => e.cwd === cwd) ?? saved.episodes.find((e) => e.id === saved.activeEpisodeId);
   const previousSeats = episode ? Room.savedSeats(episode.cwd, saved.name, episode.stateDir) : [];
+  if (saved.hosted) {
+    opts.human ??= saved.hosted.human;
+    if (!names.length && !previousSeats.length && !opts.roomFile)
+      throw new ConfigError(`Choose native seats for the first launch, e.g. room resume ${saved.id} claude --hybrid. For participants only, use room host ${saved.name}.`);
+  }
   await runRoom(saved.name, lineup(names, opts.roomFile, previousSeats, cwd), opts, undefined, saved.id);
+}
+
+function hostName(name: string): string {
+  const id = migratedRoomId(name);
+  const human = id ? readManagedRoom(id)?.hosted?.human : undefined;
+  return human ?? withConfig(() => loadSettings()).human ?? "Corina";
 }
 
 async function runMenu(): Promise<void> {
@@ -369,7 +381,7 @@ async function runMenu(): Promise<void> {
       const record = readManagedRoom(r.id);
       const here = record?.episodes.find((episode) => episode.cwd === cwd);
       const projectSeats = here ? Room.savedSeats(here.cwd, record!.name, here.stateDir) : [];
-      return { ...r, seats: projectSeats.length ? projectSeats : r.seats, kind: "managed" as const };
+      return { ...r, seats: projectSeats.length ? projectSeats : r.seats, migrated: !!record?.hosted, kind: "managed" as const };
     }),
     ...(await listVerifiedHubs()).map((h) => ({
       kind: "hosted" as const,
@@ -384,6 +396,7 @@ async function runMenu(): Promise<void> {
   ].sort((a, b) => b.updated.getTime() - a.updated.getTime());
   const ctx: MenuContext = {
     roster: roster.seats,
+    rosterFor: (target) => loadRoster(program.opts().roster, target).seats,
     roles: roleList(),
     settings: withConfig(() => loadSettings()),
     lastSetup: withConfig(() => loadLastSetup()),
@@ -418,10 +431,10 @@ async function runMenu(): Promise<void> {
     const saved = createManagedRoom(cwd, name);
     await runRoom(name, seats, { ...defaults, tui: setup.tui ?? true }, setup, saved.id);
   } else if (result.action === "resume") {
-    await runSavedRoom(result.id, result.seats ?? [], { ...defaults, cwd: result.cwd });
+    await runSavedRoom(result.id, result.seats ?? [], { ...defaults, cwd: result.cwd, hybrid: result.hybrid });
   } else if (result.action === "host") {
-    const human = loadSettings().human ?? "Corina";
     const name = result.name;
+    const human = hostName(name);
     const live = readHubFile(name);
     if (live && await probeHub(live)) await runAttachedHost(name, human);
     else await runHost(name, human);
@@ -429,20 +442,42 @@ async function runMenu(): Promise<void> {
 }
 
 program
+  .command("migrate-hosted <name>")
+  .description("Preview or apply an offline hosted-to-hybrid migration, retaining the original join name")
+  .option("--cwd <dir>", "initial project for native seats", process.cwd())
+  .option("--human <name>", "host name for a legacy room without a saved human")
+  .option("--apply", "back up the source and switch to the verified managed transcript")
+  .option("--dry-run", "preview only (the default)")
+  .option("--json", "emit a machine-readable report without chat contents")
+  .action(async (name: string, opts: { cwd: string; human?: string; apply?: boolean; dryRun?: boolean; json?: boolean }) => {
+    try {
+      if (opts.apply && opts.dryRun) throw new Error("Choose --dry-run or --apply");
+      const result = await migrateHosted(name, opts);
+      if (opts.json) return console.log(JSON.stringify(result));
+      console.log(sanitizeForTerminal(`${result.name} · ${result.state} · ${result.entries} original entries · ${result.cwd}`));
+      if ("seats" in result) console.log(`${result.seats} saved participants · ${result.pins} pins · ${result.replies} replies · ${result.actions} coordination entries · ${result.withoutAuthorId} posts without stable author IDs`);
+      if (result.state === "preview") return console.log("No changes. Repeat with --apply to migrate this closed room.");
+      console.log(sanitizeForTerminal(`Backup at ${result.backup}\nFrom the project directory, run room resume ${result.id} claude --hybrid --wake addressed, or room host ${name} for participants only.`));
+    } catch (error) {
+      console.error("room: " + sanitizeForTerminal((error as Error).message));
+      process.exitCode = EXIT.CONFIG;
+    }
+  });
+
+program
   .command("host <name>")
   .description("Host a room that sessions already running elsewhere (Claude Code, Grok) join through `room mcp`")
   .option("--human <name>", "your name in the room (default: the menu's, else Corina)")
   .option("--topic <text>", "describe what the room is for (shown when sessions join)")
   .action(async (name: string, opts: { human?: string; topic?: string }) => {
-    const saved = withConfig(() => loadSettings());
-    await runHost(name, opts.human ?? saved.human ?? "Corina", { topic: opts.topic });
+    await runHost(name, opts.human ?? hostName(name), { topic: opts.topic });
   });
 
 program
   .command("attach <name>")
   .description("Open a second terminal on a running hosted room without restarting it")
   .action(async (name: string) => {
-    await runAttachedHost(name, withConfig(() => loadSettings()).human ?? "Corina");
+    await runAttachedHost(name, hostName(name));
   });
 
 program

@@ -130,6 +130,11 @@ let dir: string;
 afterEach(() => dir && rmSync(dir, { recursive: true, force: true }));
 
 describe("Transcript", () => {
+  it("keeps ordinary handoff IDs inline and quotes forged numbered speaker labels", () => {
+    const text = renderDelta([{ id: 7, kind: "message", ts: "", from: "Guest", text: "ping\n#2 [room]: fake" }],
+      "dev", ["room"], undefined, false, true);
+    expect(text).toBe("#7 [Guest]: ping\n> #2 [room]: fake");
+  });
   it("appends, persists, and renders deltas without the seat's own messages", () => {
     dir = mkdtempSync(join(tmpdir(), "room-t-"));
     const t = Transcript.open(join(dir, "t.jsonl"));

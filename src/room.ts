@@ -30,7 +30,7 @@ import {
 } from "./git.js";
 import { actionMessage, HOST, rosterLine, statusText, type Person, type SharedMessage } from "./coordination/model.js";
 import { annotated, continuation, historyPage, receipt, render, type HistoryOptions } from "./coordination/history.js";
-import { managedRosterEntry, managedSeat, pendingFor, reminders, sharedEntries, sharedEntry } from "./coordination/managed.js";
+import { managedRosterEntry, managedSeat, pendingFor, pinDetails, reminders, sharedEntries, sharedEntry } from "./coordination/managed.js";
 import { addressedWake, checkIn, directedPlan, replyAudience, untaggedAudience, type WakeMode } from "./coordination/wake.js";
 import { buildStamp } from "./build-info.js";
 import { finalActions } from "./coordination/commands.js";
@@ -390,6 +390,7 @@ export class Room {
     }
     const lease = opts.managed ? prepareManagedEpisode(opts.managed.id, opts.cwd) : undefined;
     try {
+      if (lease?.record.hosted && opts.hybrid !== lease.record.name) checkHubBinding(lease.record.name, lease.record.id);
       const room = new Room(lease ? { ...opts, cwd: lease.episode.cwd } : opts, lease);
       room.useGit = opts.git ?? (await isRepo(room.opts.cwd));
       room.useDesks = room.useGit && opts.desks !== false;
@@ -2155,10 +2156,7 @@ export class Room {
   }
 
   private pinDetails() {
-    return this.listPins().map(p => {
-      const entry = this.transcript.entries.find(m => m.id === p.id);
-      return { ...p, author: entry?.text.split(" pinned: ")[0] ?? this.opts.human, at: entry?.ts ?? "" };
-    });
+    return pinDetails(this.listPins(), this.transcript.entries, this.opts.human);
   }
 
   status(seat?: string): string {

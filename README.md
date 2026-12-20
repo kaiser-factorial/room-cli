@@ -279,6 +279,7 @@ room start --room-file rooms/review.toml
 room resume <id>                     # continue a saved conversation in this project
 room resume <id> --cwd /path/to/repo  # choose a different working project
 room host <name>                     # reopen a shared MCP room's transcript
+room migrate-hosted <name> --dry-run # preview a closed hosted room's conversion
 room acp claude grok                 # serve the room to an editor over ACP on stdio
 room roster                          # the effective roster and where it came from
 room doctor                          # handshake every seat, print a table
@@ -461,6 +462,10 @@ Native seats can return the handoff by tagging a joined participant on the
 first or last line. Use `/preview Reviewer` in the native terminal to inspect
 pending delivery without reading it for them.
 
+During live tests, ask each participant which steps felt clunky or smooth
+inside their session. Check the wake, the inbox read and the reply in the
+original chat separately. A queued notification alone cannot confirm a turn.
+
 - The native terminal controls the scheduler, pins, holds and permissions.
   Joined participants keep their own tools and workspace. Joining gives no
   direct access to the native desks, tool traces or private harness sessions.
@@ -488,8 +493,58 @@ room resume <id> --hybrid
 Omitting the flag keeps the resumed conversation closed to joins. To pick
 a different join name, use `--hybrid-as team-lab` on start or resume and
 reuse that name on subsequent runs. Each name has its own guest credentials
-and cursors and is bound to one conversation. An existing `room host`
-history keeps its name and data. Choose a fresh name for the hybrid room.
+and cursors and is bound to one conversation. To keep an existing hosted
+room's join name and data, [migrate the hosted room](#migrate-a-hosted-room).
+
+### Migrate a hosted room
+
+Run these commands on the host computer with its usual Room profile.
+Close the original host cleanly with `/quit` and update the Room binary
+there. From the project directory, preview the conversion first.
+
+```sh
+room migrate-hosted team --dry-run
+room migrate-hosted team --apply
+```
+
+Replace `team` with the existing hosted name. Use `--cwd <project>` from
+another directory. The default is a read-only preview. Add `--json` for
+counts and paths without post contents or private participant credentials.
+If a legacy room lacks host metadata, supply `--human <name>`.
+
+The conversion keeps timestamps, original post numbers, replies, pins,
+holds, assignments and results. Existing participant credentials, wake
+registrations, per-seat read positions and local chat records stay in their
+original locations. Older messages without a stable author ID still need
+an explicit recipient when replying. The migration starts no agents, creates
+no Git worktrees and sends no wake notifications.
+
+After applying, choose one launch mode at a time.
+
+```sh
+room resume <id> claude --hybrid --wake addressed
+room host team
+```
+
+The first command uses the printed managed ID and starts a native seat.
+Name the native seats explicitly on the first launch. The second keeps
+the original participant-only workflow. Both use the same ongoing log.
+Reconnect the original chats with the same room name, chat ID, seat label
+and participant profile. Re-pair any separate `room wake-local` listeners
+and restart SSH companions as usual. Check `/who`, `/status` and `/inbox`.
+In **Past rooms**, select the migrated conversation once. Choose **Resume
+hybrid** to pick the first native seats or **Attach or host** to keep using
+only the existing chats. **Resume without joins** opens a native session
+with external access turned off for that run.
+
+The host takes the normal writer lock, verifies a private copy of the
+original records under `rooms/<id>/hosted-backup/` in the Room config,
+then switches the name to the managed history. Repeating `--apply` reports
+the same ID. The original hosted transcript and pins stay frozen. Use the
+updated Room binary for all future hosting. If an older version writes to
+the frozen files, stop and reconcile those posts with the managed log
+before reopening. The backup is a snapshot at conversion time and does
+not contain later work.
 
 ### Desks
 

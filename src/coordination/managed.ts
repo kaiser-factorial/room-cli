@@ -10,12 +10,28 @@ export const managedSeat = (name: string): Person => ({ id: "managed:" + name, n
  * details and provider state. Old entries still participate in replies. */
 export function sharedEntry(e: Entry): SharedMessage {
   const to = Array.isArray(e.to) && e.to.every(s => typeof s === "string") ? e.to : [];
-  const m = { id: e.id, from: e.from, at: e.ts, text: e.kind === "pass" ? "(passed)" : e.text, to, re: e.re };
+  const m = { id: e.id, from: e.from, at: e.ts, text: e.kind === "pass" ? "(passed)" : e.text, to,
+    ...(e.re === undefined ? {} : { re: e.re }) };
   return storedMessage(m, e);
 }
 
 export function sharedEntries(entries: Entry[]): SharedMessage[] {
   return entries.map(sharedEntry);
+}
+
+/** Do not infer an identity for older hosted posts from the current roster. */
+export function hostedEntry(m: SharedMessage): Entry {
+  const { id, at, from, text, re, to, authorId, recipients, action } = m;
+  return { id, ts: at, from, text, re, to, authorId, recipients, action,
+    ...(from === "room" ? { kind: "system", presence: true } : { kind: "message" }) };
+}
+
+export function pinDetails(pins: { id: number; text: string; author?: string; at?: string }[], entries: Entry[], human: string) {
+  return pins.map(p => {
+    const entry = entries.find(e => e.id === p.id);
+    const author = entry?.from === "room" ? entry.text.split(" pinned: ")[0] : entry?.from;
+    return { id: p.id, text: p.text, author: p.author ?? author ?? human, at: p.at ?? entry?.ts ?? "" };
+  });
 }
 
 export function pendingFor(messages: SharedMessage[], seat: Person, cursor: number) {

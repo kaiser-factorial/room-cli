@@ -962,6 +962,28 @@ describe("the menu", () => {
     r.unmount();
   });
 
+  it("selects the first native seats for a migrated room from the target project's roster", async () => {
+    let result: MenuResult | undefined;
+    const { c } = ctx({
+      rooms: () => [{
+        kind: "managed", id: "room-123", name: "game", cwd: "/old-project", seats: [], migrated: true,
+        updated: new Date("2026-10-02T12:00:00Z"), bytes: 120, archived: false, desks: 0,
+      }],
+      rosterFor: cwd => [{ name: cwd === "/old-project" ? "claude" : "other", command: "fake", args: [] }],
+    });
+    const r = render(<Menu ctx={c} onDone={(x) => (result = x)} />);
+    await tick();
+    for (const k of [DOWN, "\r", "\r"]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("Resume hybrid in /old-project");
+    expect(r.lastFrame()).toContain("Attach or host without starting native seats");
+    for (const k of [DOWN, DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("Choose native seats with space");
+    expect(result).toBeUndefined();
+    for (const k of [" ", DOWN, "\r"]) { r.stdin.write(k); await tick(); }
+    expect(result).toEqual({ action: "resume", id: "room-123", cwd: "/old-project", seats: ["claude"], hybrid: true });
+    r.unmount();
+  });
+
   it("opens a saved hosted room from Past rooms and can read its transcript", async () => {
     let result: MenuResult | undefined;
     const { c } = ctx({

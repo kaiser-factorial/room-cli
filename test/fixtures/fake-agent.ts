@@ -151,7 +151,8 @@ async function runPrompt(sessionId: string, text: string, cx: Cx, signal: AbortS
   const s = sessions.get(sessionId);
   if (!s) throw new Error(`unknown session ${sessionId}`);
   s.history.push({ role: "user", text });
-  const directives = [...text.matchAll(/^(?:\[[^\]\n]+\]: )?>> (\w+)(?: (.*))?$/gm)].map((m) => ({ verb: m[1], arg: m[2] ?? "" }));
+  // Fresh native sessions receive numbered speaker labels in the handoff.
+  const directives = [...text.matchAll(/^(?:(?:#\d+ )?\[[^\]\n]+\]: )?>> (\w+)(?: (.*))?$/gm)].map((m) => ({ verb: m[1], arg: m[2] ?? "" }));
   if (cfg.handoff) directives.push({ verb: "say", arg: s.history.length === 1 ? `@${cfg.handoff} please continue` : "received" });
   // The doctor's real prompt: "Create a file named scratch.txt ... containing the single word hello ... reply ... done".
   const natural = /file named (\S+)[^\n]*?containing (?:the single word )?(\w+)/i.exec(text);

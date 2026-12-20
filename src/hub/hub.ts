@@ -20,8 +20,10 @@ import type { WakeEvent } from "@kaiser-factorial/room-protocol";
 
 import { HOST, actionMessage, activeHolds, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "../coordination/model.js";
 import { replyAudience } from "../coordination/wake.js";
-import { sharedEntry } from "../coordination/managed.js";
-import type { Entry, Transcript } from "../transcript.js";
+import { hostedEntry, pinDetails, sharedEntry } from "../coordination/managed.js";
+import { Transcript, type Entry } from "../transcript.js";
+import { acquireManagedRoomLock, hostedBindingPath, managedRoomDir, managedTranscriptPath, readManagedRoom } from "../managed-store.js";
+import { readManagedTranscript } from "../history.js";
 import { addressedTo, createMessage, tagsIn, readMessage, replyId } from "@kaiser-factorial/room-protocol";
 import { annotated, historyPage, short, type HistoryPage as HubHistoryPage } from "../coordination/history.js";
 export type { HubMessage, HubHistoryPage };
@@ -101,7 +103,7 @@ export interface Peek {
 
 export const hubsDir = (env: NodeJS.ProcessEnv = process.env) => join(configDir(env), "hubs");
 export const hubFile = (name: string, env: NodeJS.ProcessEnv = process.env) => join(hubsDir(env), `${name}.json`);
-const safeName = (name: string) => /^[\w.-]+$/.test(name) && name !== "." && name !== ".." && name !== "members";
+export const safeName = (name: string) => /^[\w.-]+$/.test(name) && name !== "." && name !== ".." && name !== "members";
 const hubLog = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "transcript.jsonl");
 const pinsFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "pins.json");
 const metaFile = (name: string, env: NodeJS.ProcessEnv) => join(hubsDir(env), name, "meta.json");
@@ -125,8 +127,14 @@ const visible = (entry: Entry) => entry.kind === "message" || entry.presence ===
 
 /** Never let credentials or cursors for one conversation address another.
  * Check again under the host ownership lock, even after a CLI preflight. */
-export function checkHubBinding(name: string, managedId?: string | null, env = process.env): void {
+export function checkHubBinding(name: string, managedId?: string | null, env = process.env): string | undefined {
   if (!safeName(name)) throw new Error(`Invalid join name "${name}". Use letters, digits, . _ or -`);
+  const migrated = migratedRoomId(name, env);
+  if (migrated) {
+    if (managedId !== undefined && managedId !== migrated)
+      throw new Error(`Join name "${name}" belongs to a migrated room. Use room resume ${migrated} --hybrid or choose another name.`);
+    return migrated;
+  }
   const meta = metaFile(name, env);
   const saved = existsSync(meta) ? JSON.parse(readFileSync(meta, "utf8")) as { managedId?: string } : undefined;
   if (saved?.managedId && saved.managedId !== managedId) {
@@ -199,6 +207,7 @@ export function listSavedHubs(env: NodeJS.ProcessEnv = process.env): HostedSumma
     if (entry.isFile() && entry.name.endsWith(".json") && safeName(entry.name.slice(0, -5))) names.add(entry.name.slice(0, -5));
   }
   return [...names].map((name) => {
+    if (existsSync(hostedBindingPath(name, env))) return undefined;
     const info = readHubFile(name, env);
     let savedHuman: string | undefined;
     try {
@@ -235,6 +244,8 @@ export async function listVerifiedHubs(env: NodeJS.ProcessEnv = process.env): Pr
 
 export function readHostedTranscript(name: string, env: NodeJS.ProcessEnv = process.env): HubMessage[] {
   if (!safeName(name)) throw new Error(`invalid hosted room name "${name}"`);
+  const migrated = migratedRoomId(name, env);
+  if (migrated) return readManagedTranscript(migrated, env).filter(visible).map(sharedEntry);
   const log = hubLog(name, env);
   if (!existsSync(log)) return [];
   const out: HubMessage[] = [];
@@ -251,6 +262,8 @@ export function readHostedTranscript(name: string, env: NodeJS.ProcessEnv = proc
 
 export function readHostedPins(name: string, env: NodeJS.ProcessEnv = process.env): HubPin[] {
   if (!safeName(name)) throw new Error(`invalid hosted room name "${name}"`);
+  const migrated = migratedRoomId(name, env);
+  if (migrated) return managedPins(migrated, readManagedTranscript(migrated, env), env);
   try {
     const raw = JSON.parse(readFileSync(pinsFile(name, env), "utf8"));
     if (!Array.isArray(raw)) return [];
@@ -266,11 +279,38 @@ export function readHostedPins(name: string, env: NodeJS.ProcessEnv = process.en
   } catch { return []; }
 }
 
+export function migratedRoomId(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const binding = hostedBindingPath(name, env);
+  if (!existsSync(binding)) return;
+  const { managedId } = JSON.parse(readFileSync(binding, "utf8"));
+  const record = typeof managedId === "string" && readManagedRoom(managedId, env);
+  if (!record || !record.hosted || record.name !== name) throw new Error(`Missing managed conversation for ${name}. Check the migration backup.`);
+  const dir = managedRoomDir(record.id, env);
+  const path = managedTranscriptPath(record.id, env);
+  if (!existsSync(path) && !existsSync(path + ".gz")) throw new Error(`Missing managed transcript for ${name}`);
+  // An older binary might have appended to the pre-migration log.
+  for (const file of ["transcript.jsonl", "pins.json"]) {
+    const old = join(hubsDir(env), name, file);
+    const backup = join(dir, "hosted-backup", file);
+    if (existsSync(old) !== existsSync(backup) || (existsSync(old) && !readFileSync(old).equals(readFileSync(backup))))
+      throw new Error(`The original hosted ${file} changed after migration. Compare it with ${backup} before continuing.`);
+  }
+  return record.id;
+}
+
+function managedPins(id: string, entries: Entry[], env: NodeJS.ProcessEnv): HubPin[] {
+  const path = join(managedRoomDir(id, env), "pins.json");
+  return existsSync(path) ? pinDetails(JSON.parse(readFileSync(path, "utf8")), entries, "human") : [];
+}
+
 export class Hub {
   readonly messages: HubMessage[] = [];
   private readonly hostedPins: HubPin[] = [];
   get pins(): HubPin[] { return this.native?.pins() ?? this.hostedPins; }
   private unobserve?: () => void;
+  /** Hosted-only mode for a migrated room. No native seats or project writes. */
+  private migrated?: { id: string; transcript: Transcript };
+  private releaseManaged?: () => void;
   private readonly members = new Map<string, Member>();
   private readonly seats = new Map<string, Member>();
   private readonly waiters = new Set<() => void>();
@@ -301,7 +341,7 @@ export class Hub {
   }
 
   get lastId(): number {
-    return this.native?.transcript.last ?? this.messages.at(-1)?.id ?? 0;
+    return this.native?.transcript.last ?? this.migrated?.transcript.last ?? this.messages.at(-1)?.id ?? 0;
   }
 
   onMessage(f: (m: HubMessage) => void): () => void {
@@ -412,7 +452,7 @@ export class Hub {
     }
     if (active) this.members.delete(active[0]);
     // A harness label is user input. Never embed it in a trusted native system line.
-    this.system(`${name} ${resumed ? "resumed" : "joined"}${!this.native && o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
+    this.system(`${name} ${resumed ? "resumed" : "joined"}${!this.native && !this.migrated && o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
     if (!resumed) m.cursor = this.lastId;
     this.members.set(token, m);
     return { token, name, history: recent, pins: [...this.pins], topic: this.topic, cursor: m.cursor, lastId: this.lastId, resumed, holds: this.activeHolds(), lease, wakeVersion: 1 };
@@ -437,6 +477,13 @@ export class Hub {
   private publish(msg: HubMessage): HubMessage {
     this.assertOwned();
     if (this.native) return sharedEntry(this.native.append(msg));
+    if (this.migrated) {
+      const e = hostedEntry(msg);
+      const written = this.migrated.transcript.append(e.from, e.kind, e.text, undefined, undefined, e.re, e);
+      const saved = sharedEntry(written);
+      this.accept(saved);
+      return saved;
+    }
     this.ensurePrivateDir();
     appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n", { mode: 0o600 });
     this.accept(msg);
@@ -467,7 +514,12 @@ export class Hub {
 
   coordinate(args: Record<string, unknown>, token?: string): HubMessage {
     const actor = token === undefined ? { id: HOST, name: this.human } : this.member(token);
-    const sent = this.publish(actionMessage(this.lastId + 1, args, actor, this.people(), this.messages, this.pins));
+    // Native pins originate as local system entries. Only the operator
+    // may reference those records to release or replace an active pin.
+    const pin = token === undefined && this.migrated && this.pins.some(p => p.id === args.id)
+      ? this.migrated.transcript.entries.find(e => e.id === args.id && e.kind === "system") : undefined;
+    const history = pin ? [...this.messages, sharedEntry(pin)] : this.messages;
+    const sent = this.publish(actionMessage(this.lastId + 1, args, actor, this.people(), history, this.pins));
     const { re, action } = sent;
     if (token !== undefined) this.member(token).lastPost = sent.id;
     if (re && (action?.kind === "release" || action?.kind === "replace")) this.unpin(re);
@@ -524,7 +576,8 @@ export class Hub {
 
   private savePins(): void {
     this.ensurePrivateDir();
-    writeFileSync(pinsFile(this.name, this.env), JSON.stringify(this.pins, null, 2) + "\n", { mode: 0o600 });
+    const path = this.migrated ? join(managedRoomDir(this.migrated.id, this.env), "pins.json") : pinsFile(this.name, this.env);
+    writeFileSync(path, JSON.stringify(this.pins, null, 2) + "\n", { mode: 0o600 });
   }
 
   postAs(token: string, text: string, re?: number): HubMessage {
@@ -661,6 +714,9 @@ export class Hub {
   }
 
   private releaseOwner(): void {
+    this.releaseManaged?.();
+    this.releaseManaged = undefined;
+    this.migrated = undefined;
     const token = this.ownerToken;
     if (token && readOwner(ownerFile(this.name, this.env))?.token === token) rmSync(ownerFile(this.name, this.env), { force: true });
     this.ownerToken = undefined;
@@ -706,8 +762,16 @@ export class Hub {
     }
   }
 
-  async start(): Promise<HubInfo> {
-    this.ensurePrivateDir();
+  /** Apply an offline conversion under exactly the same claim as room host,
+   * including the legacy owner file. Never publish a network endpoint. */
+  static async offline<T>(name: string, env: NodeJS.ProcessEnv, convert: () => T): Promise<T> {
+    const hub = new Hub(name, "offline", env);
+    await hub.claimHost();
+    try { return convert(); }
+    finally { hub.releaseOwner(); }
+  }
+
+  private async claimHost(): Promise<void> {
     this.acquireOwner();
     try {
       const existing = readHubFile(this.name, this.env);
@@ -716,16 +780,33 @@ export class Hub {
       if (existing && await probeHub(existing)) throw new Error(`room ${this.name} is already hosted (pid ${existing.pid})`);
       const owner: Owner = { pid: process.pid, stamp: processStamp(process.pid), token: this.ownerToken!, lockKind: this.releaseClaim?.kind === "sqlite" ? "sqlite" : undefined };
       this.publishOwner(owner);
+    } catch (err) {
+      this.releaseOwner();
+      throw err;
+    }
+  }
+
+  async start(): Promise<HubInfo> {
+    this.ensurePrivateDir();
+    await this.claimHost();
+    try {
       // The constructor may have run before the previous host finished. State
       // is authoritative only once this process owns the room.
       const managedId = this.native?.id;
-      checkHubBinding(this.name, managedId, this.env);
+      const migrated = checkHubBinding(this.name, managedId, this.env);
       this.messages.length = 0;
       if (this.native) {
         for (const e of this.native.transcript.entries) if (visible(e)) this.messages.push(sharedEntry(e));
         this.unobserve = this.native.transcript.onAppend(e => {
           if (visible(e)) this.accept(sharedEntry(e));
         });
+      } else if (migrated) {
+        this.releaseManaged = acquireManagedRoomLock(migrated, this.env);
+        const transcript = Transcript.open(managedTranscriptPath(migrated, this.env));
+        if (transcript.skipped) throw new Error("Unreadable managed transcript. Inspect it before hosting.");
+        this.migrated = { id: migrated, transcript };
+        for (const entry of transcript.entries) if (visible(entry)) this.messages.push(sharedEntry(entry));
+        this.hostedPins.splice(0, this.hostedPins.length, ...managedPins(migrated, transcript.entries, this.env));
       } else {
         this.messages.push(...readHostedTranscript(this.name, this.env));
         this.pins.splice(0, this.pins.length, ...readHostedPins(this.name, this.env));
@@ -735,7 +816,7 @@ export class Hub {
       if (existsSync(saved)) for (const seat of JSON.parse(readFileSync(saved, "utf8")) as Member[]) {
         this.seats.set(seat.id, seat);
       }
-      writeFileSync(metaFile(this.name, this.env), JSON.stringify({ human: this.human, managedId }), { mode: 0o600 });
+      if (!migrated) writeFileSync(metaFile(this.name, this.env), JSON.stringify({ human: this.human, managedId }), { mode: 0o600 });
       const key = randomBytes(16).toString("hex");
       this.server = createServer((req, res) => void this.handle(req, res, key).catch(() => res.headersSent ? res.end() : send(res, 500, { error: "internal error" })));
       await new Promise<void>((resolve, reject) => {
@@ -744,7 +825,7 @@ export class Hub {
       });
       const addr = this.server.address();
       const port = typeof addr === "object" && addr ? addr.port : 0;
-      this.info = { name: this.name, port, key, pid: process.pid, human: this.human, stamp: owner.stamp, ownerToken: owner.token, topic: this.topic, managedId };
+      this.info = { name: this.name, port, key, pid: process.pid, human: this.human, stamp: processStamp(process.pid), ownerToken: this.ownerToken, topic: this.topic, managedId };
       writeFileSync(hubFile(this.name, this.env), JSON.stringify(this.info), { mode: 0o600 });
       return this.info;
     } catch (err) {

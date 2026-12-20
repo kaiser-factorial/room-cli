@@ -235,6 +235,8 @@ export class JoinServer {
     const want = args.room ? String(args.room) : undefined;
     const hub = want ? hubs.find(h => h.name === want) : hubs.length === 1 ? hubs[0] : undefined;
     if (!hub) {
+      if (want && readHubFile(want, this.env))
+        throw new Error(`Found the local descriptor for ${want} but could not reach the host. Check that it is running and this terminal can connect to 127.0.0.1.`);
       if (want) throw new Error(`No room named ${want} is hosted. Hosted: ${hubs.map(h => h.name).join(", ") || "none"}.`);
       throw new Error(hubs.length ? `Several rooms are hosted (${hubs.map(h => h.name).join(", ")}). Say which.` : "No room is hosted. The human starts one with room host <name>.");
     }
