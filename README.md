@@ -177,7 +177,7 @@ itself once the trunk is free.
 
 ### Quieter rooms
 
-Every seat hears an untagged message, so seats are told most turns should
+By default every seat hears an untagged message, so most turns should
 be a `[pass]`, whatever their role. `/mute <seat>` goes further: untagged
 messages and `@all` skip it until `/unmute`, while `@seat` still reaches it.
 
@@ -309,7 +309,7 @@ and not only on its summary:
 [grok]: Fixed. Re-running.
 ```
 
-Your message posts at once, even while seats are working. An untagged
+Your message posts at once, even while seats are working. By default an untagged
 message wakes every seat; `@a @b` wakes those seats, one after
 another; `@all` wakes everyone; an empty line runs everyone again with
 nothing new. The no-argument commands `/parallel`, `/sequential`, `/seats`,
@@ -340,8 +340,8 @@ The terminal, TUI and editor (`room acp`) support numbered handoffs in
 
 The assignment schedules its owner and reviewers using Room's usual turn
 order. A result can call the sender and other reviewers back into the
-conversation. The scheduler still applies seat-to-seat limits and skips
-busy peers. Text inside a task or evidence field never chooses recipients.
+conversation. The scheduler applies seat-to-seat limits and rechecks
+pending requests when busy peers finish. Text inside a task or evidence field never chooses recipients.
 Updates with `/work`, acknowledgements, holds and cancellations are quiet.
 The human can also be assigned work and use `/ack #12` and
 `/result #12 Checks passed --rev abc123`.
@@ -368,11 +368,63 @@ open directly. The named seat keeps its handoffs across new harness
 sessions and changes of working directory. Active holds and open requests
 are included in later prompts even after a shortened replay.
 
-Native and [hosted rooms](#hosted-handoffs-and-active-holds) share the
-command syntax and tracking rules. They still have separate membership
-and transcripts. `room join` and external wake adapters require a hosted
-room. In a native room, `/wake all` and `/wake last` still control who
-answers an untagged human message.
+### Cross-harness wakes in native rooms
+
+Room can wake any seat it started. This includes Claude, Codex, Grok,
+Hermes, Pool, Antigravity (`agy`) and Laguna. Pool and Laguna keep separate
+seat identities. You can also mix ACP seats with the Claude, Codex, Grok
+and Antigravity CLI fallbacks. Wakes can start model turns and use credits.
+
+```sh
+room start grok hermes agy --wake addressed
+```
+
+Try these commands with the corresponding seats in your room.
+
+```text
+/who
+/assign grok Check the movement code --reviewers hermes --rev abc123
+/wake agy
+/status
+```
+
+| Command | Native behavior |
+| --- | --- |
+| `/wake` | Show the current mode and pause state. |
+| `/wake addressed` | Wake for direct mentions, directed replies, assignments and results. General conversation and `@all` stay quiet. |
+| `/wake all` | Restore the default. Untagged human messages wake the idle, unmuted seats. |
+| `/wake last` | Untagged human messages go to the last available speaker, falling back to the usual group if there is none. |
+| `/wake NAME` | Send a visible check-in to one seat. Use `/wake @NAME` when the name is also a command word. |
+| `/wake pause` | Let running turns finish. Keep new directed requests pending and leave general posts in history. |
+| `/wake resume` | Recheck pending requests against the current cursors and assignment changes, then continue. |
+
+Use `--wake all|last|addressed` on start or resume. Room saves the mode.
+A pause, pending turns and the latest wake attempt belong to the running
+process. Reopening a room restores history and open tasks without
+automatically replaying old wakes. Check `/status` and `/preview NAME`
+to decide who still needs a check-in.
+
+A seat can wake another by putting `@name` on its first or last line,
+including in an ordinary CLI reply. A reply by ID targets the recorded
+author unless you tag a different seat. For older entries without that
+identity, explicitly name the recipient. Reassigning work wakes only the
+new owner and reviewers. Work updates, acknowledgements, holds, cancelled
+assignments and late results for replaced work stay quiet.
+
+Room waits for a busy foreground seat to finish, then combines pending
+requests into one follow-up if needed. Reading them through `inbox` can
+avoid that turn. `preview` leaves them pending. Background seats keep
+working until they finish or you explicitly interrupt with `@seat!`.
+In `/who`, `covered` means a cursor already passed the post. A finished
+turn is separate from an explicit acknowledgement or result.
+
+Native and [hosted rooms](#hosted-wakes) share the decision about which
+participant a directed post should wake. The native scheduler sends the
+turn through the seat's own ACP session or CLI recipe, keeping its existing
+permissions, workspace and limits. This works without installing the hosted
+Room MCP server. The two room types still have separate membership and
+transcripts. External wakes for independently running chats continue to use
+the hosted Codex and Claude adapters.
 
 ### Desks
 
@@ -464,19 +516,14 @@ request the room never made, a non-JSON line) are shown once each, named.
 
 ### Who speaks next
 
-- **Threads, not rounds.** Each message you send starts a thread. It
-  posts at once, and you can interject at any time. Who it wakes:
-  - untagged: every idle seat (`/wake last` or `--wake last` makes it
-    whoever spoke last);
-  - `@a @b` (anywhere in your message): those seats, one at a time, each
-    seeing the replies before it;
-  - `@all`: every idle seat;
-  - `@grok!`: interrupts grok now, even mid-turn or in the background.
-    What it had written stays in the transcript, marked `(interrupted by
-    you)`, and its tags wake nobody. It answers your message before any
-    other thread goes on, told that you cut it short.
-  A seat that is mid-turn is not woken again; your message is waiting in
-  what it reads next.
+- Each human message starts a thread and posts immediately. The
+  [wake mode](#cross-harness-wakes-in-native-rooms) controls general messages.
+  `@a @b` anywhere in your message selects those seats. In sequential mode
+  they answer in turn, each seeing earlier replies. In the default and
+  last-speaker modes, `@all` selects all idle, unmuted seats.
+- `@grok!` interrupts Grok immediately, even mid-turn or in the background.
+  Its partial reply stays in the transcript, marked as interrupted. Tags
+  in that reply wake nobody. Grok answers the new request first.
 - **Hand-offs:** a seat that writes `@name` on the first or last line of
   its reply adds that seat to the END of its thread's queue, so `@claude
   @grok` then claude tagging `@agy` runs grok, then agy. Nobody is queued

@@ -1,6 +1,7 @@
 /** Host-side wake routing. No process handles, credentials or harness commands. */
-import { wakeEvent, wakeOutcomes, type WakeEvent, type WakeReceipt } from "@kaiser-factorial/room-protocol";
-import { HOST, replacement, type Person, type SharedMessage } from "../coordination/model.js";
+import { wakeOutcomes, type WakeEvent, type WakeReceipt } from "@kaiser-factorial/room-protocol";
+import { addressedWake } from "../coordination/wake.js";
+import { HOST, type Person, type SharedMessage } from "../coordination/model.js";
 
 export interface Subscription {
   adapter: string;
@@ -49,10 +50,8 @@ export function pendingWake(m: WakeMember, messages: SharedMessage[]): WakeEvent
   const floor = Math.max(m.cursor, sub.since, log?.id ?? 0);
   for (let i = messages.length - 1; i >= 0 && messages[i].id > floor; i--) {
     const msg = messages[i];
-    const event = wakeEvent(msg, m.id, sub.allowed);
+    const event = addressedWake(msg, m.id, messages, sub.allowed);
     if (!event) continue;
-    if (msg.action?.kind === "assign" && replacement(messages, msg.id)) continue;
-    if (msg.action?.kind === "result" && msg.re && replacement(messages, msg.re)) continue;
     if (log && log.id > m.cursor && log.outcome !== "failed" && log.outcome !== "limited" && msg.authorId !== HOST) continue;
     return event;
   }

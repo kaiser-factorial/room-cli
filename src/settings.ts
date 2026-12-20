@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse, stringify } from "smol-toml";
+import type { WakeMode } from "./coordination/wake.js";
 import { ConfigError } from "./config.js";
 
 export interface Settings {
@@ -23,7 +24,7 @@ export interface Settings {
   personas?: Record<string, string>;
   /** `auto`, `you`, `off`, or an OpenRouter model id. */
   moderator?: string;
-  wake?: "last" | "all";
+  wake?: WakeMode;
   cap?: number | "off";
   /** Open rooms in the TUI. */
   tui?: boolean;
@@ -77,7 +78,7 @@ function readSettings(path: string): Settings {
     roles: map(doc.roles),
     personas: map(doc.personas),
     moderator: str(doc.moderator),
-    wake: doc.wake === "all" || doc.wake === "last" ? doc.wake : undefined,
+    wake: doc.wake === "all" || doc.wake === "last" || doc.wake === "addressed" ? doc.wake : undefined,
     cap: typeof doc.cap === "number" ? doc.cap : doc.cap === "off" ? "off" : undefined,
     tui: typeof doc.tui === "boolean" ? doc.tui : undefined,
     shareSkills: typeof doc.shareSkills === "boolean" ? doc.shareSkills : undefined,

@@ -136,6 +136,17 @@ describe("room acp", () => {
     expect(task.text).toContain("**a>** ok");
     expect(task.text).not.toContain("**b>**");
     expect((await ed.prompt(s.sessionId, "/status")).text).toContain("awaiting acknowledgement for demo");
+    expect((await ed.prompt(s.sessionId, "/wake pause")).text).toContain("paused");
+    expect((await ed.prompt(s.sessionId, "/wake b")).text).not.toContain("**b>**");
+    const resumed = await ed.prompt(s.sessionId, "/wake resume");
+    expect(resumed.text).toContain("**b>** ok");
+    expect(resumed.text).not.toContain("**a>**");
+    const history = await ed.prompt(s.sessionId, "/history 1");
+    const replyTo = history.text.match(/#(\d+) \[b\]/)?.[1];
+    expect(replyTo).toBeDefined();
+    const reply = await ed.prompt(s.sessionId, `/re #${replyTo} one more thing`);
+    expect(reply.text).toContain("**b>** ok");
+    expect(reply.text).not.toContain("**a>**");
 
     const combined = await ed.prompt(s.sessionId, "/parallel >> say switched");
     expect(combined.text).toContain("room mode: parallel");

@@ -19,7 +19,8 @@ import { claimWake, finishWake, pendingWake, subscribe, type Subscription, type 
 import type { WakeEvent } from "@kaiser-factorial/room-protocol";
 
 import { HOST, actionMessage, activeHolds, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "../coordination/model.js";
-import { addressedTo, createMessage, mentionsIn, tagsIn, readMessage, replyId } from "@kaiser-factorial/room-protocol";
+import { replyAudience } from "../coordination/wake.js";
+import { addressedTo, createMessage, tagsIn, readMessage, replyId } from "@kaiser-factorial/room-protocol";
 import { annotated, historyPage, short, type HistoryPage as HubHistoryPage } from "../coordination/history.js";
 export type { HubMessage, HubHistoryPage };
 export { addressedTo, tagsIn } from "@kaiser-factorial/room-protocol";
@@ -391,16 +392,7 @@ export class Hub {
     msg.authorId = actor?.id;
     if (from !== "room" && re !== undefined && parent && parent.from !== "room") {
       const explicit = tagsIn(text, names.filter(n => n !== from));
-      const unknown = mentionsIn(text, names).filter(t => t.toLowerCase() !== "all" && !names.some(n => n.toLowerCase() === t.toLowerCase()));
-      if (unknown.length) throw new Error(`Not sent. Unresolved: @${unknown.join(", @")}. Would address ${msg.to.join(", ") || "nobody"}. Check /who and edit the reply.`);
-      if (!explicit.length) {
-        const original = people.find(p => p.id === parent.authorId);
-        if (!original) {
-          const reused = people.some(p => p.name.toLowerCase() === parent.from.toLowerCase());
-          throw new Error(`Not sent. #${re} author ${parent.from} ${!parent.authorId ? "has no recorded identity" : reused ? "has been replaced by a different seat" : "is disconnected"}. Check /who and explicitly tag the intended recipient.`);
-        }
-        msg.to = original.id === actor?.id ? [] : [original.name];
-      }
+      msg.to = replyAudience(parent, actor?.id, people, explicit, text);
     }
     msg.recipients = people.filter(p => msg.to.includes(p.name)).map(p => p.id);
     return this.publish(msg);

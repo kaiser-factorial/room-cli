@@ -4,6 +4,7 @@
  */
 import { readFileSync } from "node:fs";
 import { ROLE_PRESETS } from "./roles.js";
+import { untaggedAudience, type WakeMode } from "./coordination/wake.js";
 import type { SeatConfig } from "./seat/types.js";
 
 /** Persona text from `prompt` or `promptFile`, or undefined. */
@@ -39,6 +40,7 @@ export interface PreambleOptions {
   linked?: string[];
   /** Whether the seat has the room's MCP tools. */
   tools?: boolean;
+  wake?: WakeMode;
   /** A command that must pass in a desk before its work lands. */
   landCheck?: string;
   /** How many skills the room shares through its `skills` tool. */
@@ -82,8 +84,8 @@ export function buildPreamble(o: PreambleOptions): string {
     persona,
     `Seats in the room:\n${roster}`,
     `How turns work: messages from others arrive labeled \`[name]: text\`. Lines from \`[room]\` are the orchestrator, not a participant. You are woken when someone tags you or the human writes to the whole room, and you see everything said since your last turn. Reply as yourself; do not write lines for other seats.`,
-    `Addressing: this is a group chat, and messages arrive whenever they are sent. You are woken when someone tags you. To want an answer from a seat, tag it with \`@name\` on the first or last line of your reply (\`@a @b\` for several, \`@all\` for everyone); tagged seats answer after you, one at a time. Tag only when you need an answer: agreeing needs no tag, and tagging just to agree starts an echo the room will pause. A seat that is busy reads your message when it is free.`,
-    `Passing: reply with exactly \`${PASS}\` when you have nothing to add. Every seat is woken by an untagged message, so most turns should be a pass: speak when you bring something new (a finding, a disagreement, work done, a question that needs answering), not to agree, thank, restate, or summarise a short exchange. That holds whatever your role says: a role shapes how you contribute when you do, not whether you must. Silence is a valid contribution and ${o.human} prefers it to filler.`,
+    `Addressing: this is a group chat, and messages arrive whenever they are sent. You are woken when someone tags you. To want an answer from a seat, tag it with \`@name\` on the first or last line of your reply (\`@a @b\` for several, ${o.wake === "addressed" ? "broadcasts stay quiet in addressed mode" : "\`@all\` for everyone"}); tagged seats answer after you, one at a time. Tag only when you need an answer: agreeing needs no tag, and tagging just to agree starts an echo the room will pause. A directed message during a foreground turn can wake that seat again if it stays unread. A reply linked by ID addresses the recorded author unless you name another recipient. Your prompt already includes the messages that woke you.`,
+    `Passing: reply with exactly \`${PASS}\` when you have nothing to add. Untagged human messages wake ${untaggedAudience(o.wake)}. On every turn, speak when you bring something new (a finding, a disagreement, work done, a question that needs answering), not to agree, thank, restate, or summarise a short exchange. That holds whatever your role says: a role shapes how you contribute when you do, not whether you must. Silence is a valid contribution and ${o.human} prefers it to filler.`,
     perms,
     git,
     `Numbered coordination posts track assignments and active holds. Respect the human's holds until released. Check for cancellations and replacements before acting. Report only work you performed, using the exact revision you checked. Acknowledgements and results are separate.`,

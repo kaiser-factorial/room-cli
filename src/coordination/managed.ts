@@ -1,23 +1,10 @@
 /** Native transcript adapter. Seat identity belongs to the named seat in this
  * conversation and survives a new harness session or working directory. */
 import type { Entry } from "../transcript.js";
-import { activeHolds, handoffs, replacement, storedMessage, type Person, type RosterEntry, type SharedMessage } from "./model.js";
+import { activeHolds, handoffs, storedMessage, type Person, type RosterEntry, type SharedMessage } from "./model.js";
 import { short } from "./history.js";
 
 export const managedSeat = (name: string): Person => ({ id: "managed:" + name, name });
-
-/** A replacement informs the previous owner but only queues the new team.
- * Free text, filenames and evidence references never select a seat. */
-export function turnTargets(message: SharedMessage, people: Person[], messages: SharedMessage[]): string[] {
-  const a = message.action;
-  if (a?.kind !== "assign" && a?.kind !== "result") return [];
-  if (message.re && a.kind === "result" && replacement(messages, message.re)) return [];
-  const ids = a.kind === "assign" ? [a.owner!.id, ...a.reviewers?.map(p => p.id) ?? []] : message.recipients ?? [];
-  return [...new Set(ids)].flatMap(id => {
-    const p = people.find(x => x.id === id);
-    return p && p.id !== message.authorId ? [p.name] : [];
-  });
-}
 
 /** No second message store or ID sequence. Omit private context keys, tool
  * details and provider state. Old entries still participate in replies. */

@@ -46,7 +46,7 @@ export class Scheduler {
  * `@` glued to a preceding word (an email, a decorator) does not count.
  */
 export function scanMentions(text: string, names: string[]): string[] {
-  const stripped = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+  const stripped = text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
   const found: string[] = [];
   const re = /(?:^|[\s(,;:>"'*_])@([\w-]+)/g;
   let m: RegExpExecArray | null;
@@ -81,7 +81,7 @@ export function parseAddress(text: string, seats: string[]): { targets: string[]
  * count. Order of first appearance.
  */
 export function humanTags(text: string, seats: string[]): { seats: string[]; all: boolean; urgent: string[] } {
-  const stripped = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+  const stripped = text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
   const out = { seats: [] as string[], all: false, urgent: [] as string[] };
   const re = /(?:^|[\s(,;:>"'*_])@([\w-]+)(!?)/g;
   let m: RegExpExecArray | null;

@@ -10,6 +10,7 @@ import { TerminalNames, terminalColour } from "../ui/names.js";
 import { MarkdownLines } from "../ui/markdown.js";
 import { sanitizeForTerminal } from "../ui/terminal.js";
 import { continuation, receipt, short } from "../coordination/history.js";
+import { checkIn } from "../coordination/wake.js";
 import { rosterLine, type RosterEntry } from "../coordination/model.js";
 import { coordinationArgs, coordinationHelp, historyArgs } from "../coordination/commands.js";
 import { callHub } from "./client.js";
@@ -93,7 +94,7 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
           const name = t.slice(6).trim().replace(/^@/, "");
           const target = hub.who().find(m => m.name.toLowerCase() === name.toLowerCase());
           if (!target?.wake) throw new Error("Choose a connected participant with wake enabled. Check /who.");
-          print(receipt(hub.post(human, `@${target.name} Please check your Room inbox.`)));
+          print(receipt(hub.post(human, checkIn(target.name))));
         } else if (t.startsWith("/history") || t.startsWith("/thread")) {
           const args = historyArgs(t);
           const page = hub.history(args);

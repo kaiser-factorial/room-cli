@@ -18,6 +18,8 @@
 import { realpathSync } from "node:fs";
 import type { McpServerEntry, Skill } from "../discover.js";
 import * as acp from "@agentclientprotocol/sdk";
+import { parsePost } from "@kaiser-factorial/room-protocol";
+import type { WakeMode } from "../coordination/wake.js";
 import { COMMAND_HELP, COORDINATION_COMMANDS, runCommand, splitLeadingCommand } from "../commands.js";
 import { createManagedRoom, resolveManagedRoom } from "../managed-store.js";
 import type { HumanChoice } from "../permissions.js";
@@ -44,7 +46,7 @@ export interface AcpServerOptions {
   desks?: boolean;
   /** New rooms start in auto mode. */
   auto?: boolean;
-  wake?: "last" | "all";
+  wake?: WakeMode;
   cap?: number | null;
   /** Room mode for new sessions. */
   mode?: RoomMode;
@@ -72,6 +74,7 @@ const COMMANDS: acp.AvailableCommand[] = [
   ...COORDINATION_COMMANDS.map(c => ({
     name: c.name.slice(1), description: c.description, ...(c.args ? { input: { hint: c.args } } : {}),
   })),
+  { name: "re", description: "Reply to a post by ID, addressing its original author", input: { hint: "ID TEXT" } },
   { name: "next", description: "Another round with no new message" },
   { name: "seats", description: "Seats, their modes and sessions, and what is queued" },
   { name: "parallel", description: "Every seat answers at once; file changes are refused" },
@@ -87,7 +90,7 @@ const COMMANDS: acp.AvailableCommand[] = [
   { name: "cmd", description: "Run one of a seat's own slash commands", input: { hint: "<seat> /<command> [args]" } },
   { name: "sync", description: "Bring the room's landed work into your branch (fast-forward)" },
   { name: "mod", description: "Who decides when a limit trips: an OpenRouter model, you (here: held), or off", input: { hint: "off|you|auto|<model>" } },
-  { name: "wake", description: "Who an untagged message wakes: whoever spoke last, or every idle seat", input: { hint: "last|all" } },
+  { name: "wake", description: "Choose a wake policy, pause or resume delivery, or check in with one seat", input: { hint: "last|all|addressed|pause|resume|@seat" } },
   { name: "auto", description: "Tool calls run without asking, except deny and ask rules", input: { hint: "[on|off]" } },
   { name: "mode", description: "Show or set a seat's session mode", input: { hint: "<seat> [mode]" } },
   { name: "perm", description: "Show a seat's room policy, or add a rule", input: { hint: "<seat> [allow|ask|deny <pattern>]" } },
@@ -99,9 +102,10 @@ const COMMANDS: acp.AvailableCommand[] = [
   { name: "help", description: "What you can type here" },
 ];
 
-const HELP = `Type to talk to the room; every seat answers in turn. \`@seat text\` talks to one seat.
+const HELP = `Type to talk to the room. Use /wake to check who answers. \`@seat text\` talks to one seat.
 Commands:
 ${COMMAND_HELP}
+  /re ID TEXT            reply to a post by ID
   /next                  another round with no new message`;
 
 const TOOL_KINDS = new Set<string>(["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"]);
@@ -259,6 +263,16 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
   async function handlePrompt(room: Room, ui: AcpServerUI, text: string): Promise<acp.StopReason> {
     const { command, message } = splitLeadingCommand(text);
     if (text === "" || text === "/next") return (await room.continueRound()).cancelled ? "cancelled" : "end_turn";
+    if (/^\/re(?:\s|$)/.test(text)) {
+      try {
+        const post = parsePost(text);
+        if (post.re === undefined) throw new Error("Use /re ID TEXT");
+        return (await room.say(post.text, post.re)).cancelled ? "cancelled" : "end_turn";
+      } catch (err) {
+        ui.block((err as Error).message, true);
+        return "end_turn";
+      }
+    }
     if (command === "/help") {
       ui.block(HELP, true);
       if (message) return (await room.say(message)).cancelled ? "cancelled" : "end_turn";

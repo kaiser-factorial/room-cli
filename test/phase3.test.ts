@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Room, type RoomUI } from "../src/room.js";
+import { runCommand } from "../src/commands.js";
 import { scanMentions } from "../src/scheduler.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent } from "../src/seat/types.js";
 
@@ -112,6 +113,111 @@ describe("scanMentions", () => {
 });
 
 describe("hand-offs", () => {
+  it("directs replies by recorded author and leaves general posts quiet in addressed mode", async () => {
+    const { room, fakes } = await openRoom({ a: ["one", "two", "three"], b: [], c: [] });
+    try {
+      await room.say("@a first");
+      const first = room.transcript.last;
+      await room.say("follow up", first);
+      expect(fakes.get("a")!.prompts).toHaveLength(2);
+      expect(fakes.get("b")!.prompts).toHaveLength(0);
+      await room.say("@c redirect", first);
+      await expect(room.say("@ghost redirect", first)).rejects.toThrow("Unresolved");
+      const old = room.transcript.append("a", "message", "legacy post");
+      await expect(room.say("which author?", old.id)).rejects.toThrow("no recorded identity");
+      await room.say("operator note", first - 1);
+      await runCommand(room, "/wake addressed", () => {});
+      await room.say("context");
+      await room.say("@all announcement");
+      expect(fakes.get("a")!.prompts).toHaveLength(2);
+      expect(fakes.get("b")!.prompts).toHaveLength(0);
+      expect(fakes.get("c")!.prompts).toHaveLength(1);
+      await room.wakeSeat("@A");
+      expect(fakes.get("a")!.prompts[2]).toContain("[Corina]: context");
+      expect(room.who()).toContain("direct · turn finished");
+    } finally { await room.stop(); }
+  });
+
+  it("parks directed requests, coalesces unread bursts and discards withdrawn work before resume", async () => {
+    const { room, fakes } = await openRoom({ a: ["@b continue"], b: [], c: [] });
+    const command = async (text: string) => {
+      const replies: string[] = [];
+      const rounds: Promise<unknown>[] = [];
+      await runCommand(room, text, line => replies.push(line), done => rounds.push(done));
+      await Promise.all(rounds);
+      return replies.join("\n");
+    };
+    try {
+      await command("/wake pause");
+      await room.say("note");
+      await room.say("@a one");
+      await room.say("@a two");
+      const task = room.coordinate({ kind: "assign", owner: "c", text: "old" });
+      await task.done;
+      room.coordinate({ kind: "cancel", id: task.message.id, text: "withdraw" });
+      expect(room.who()).toContain("wake acp paused");
+      expect(room.queued).toEqual(["a"]);
+      expect(room.roundRunning).toBe(false);
+      expect(fakes.get("a")!.prompts).toHaveLength(0);
+      expect(await command("/wake nobody")).toContain("Choose a seat");
+      await command("/wake resume");
+      expect(fakes.get("a")!.prompts).toHaveLength(1);
+      expect(fakes.get("a")!.prompts[0]).toMatch(/one[\s\S]*two/);
+      expect(fakes.get("b")!.prompts).toHaveLength(1);
+      expect(fakes.get("c")!.prompts).toHaveLength(0);
+      expect(await command("/wake @c")).toContain("Posted check-in");
+      expect(fakes.get("c")!.prompts).toHaveLength(1);
+      await command("/wake resume");
+      expect(fakes.get("a")!.prompts).toHaveLength(1);
+    } finally { await room.stop(); }
+  });
+
+  it("holds peer broadcasts in addressed mode and ignores code, self and quiet coordination actions", async () => {
+    const { room, fakes } = await openRoom({ a: ["@all hello", "sample\n```ts\n@b", "@a me", "@c next"], b: [], c: [] });
+    try {
+      room.setWake("addressed");
+      for (let i = 0; i < 4; i++) await room.wakeSeat("a");
+      await room.coordinate({ kind: "work", text: "@b status" }).done;
+      await room.coordinate({ kind: "hold", text: "@b wait", condition: "done" }).done;
+      expect(fakes.get("a")!.prompts).toHaveLength(4);
+      expect(fakes.get("b")!.prompts).toHaveLength(0);
+      expect(fakes.get("c")!.prompts).toHaveLength(1);
+    } finally { await room.stop(); }
+  });
+
+  it("does not replay paused work after cancellation or auto-retry a failed wake", async () => {
+    const { room, fakes } = await openRoom({ a: [() => { throw new Error("authentication required"); }, "ready"] });
+    try {
+      await room.pauseWakes(true);
+      await room.wakeSeat("a");
+      await room.cancel();
+      await room.pauseWakes(false);
+      expect(fakes.get("a")!.prompts).toHaveLength(0);
+      await room.wakeSeat("a");
+      expect(room.who()).toContain("direct · failed");
+      expect(room.benched.has("a")).toBe(true);
+      await room.pauseWakes(true);
+      await room.pauseWakes(false);
+      expect(fakes.get("a")!.prompts).toHaveLength(1);
+      await room.wakeSeat("a");
+      expect(room.who()).toContain("direct · turn finished");
+    } finally { await room.stop(); }
+  });
+
+  it("dispatches a wake received during a harness command once that command finishes", async () => {
+    let unblock!: () => void;
+    const gate = new Promise<void>(resolve => unblock = resolve);
+    const { room, fakes } = await openRoom({ a: [async () => { await gate; return "compacted"; }, "caught up"] });
+    try {
+      const command = room.seatCommand("a", "compact");
+      const follow = room.wakeSeat("a");
+      const id = room.transcript.last;
+      expect(room.queued).toEqual(["a"]);
+      unblock();
+      await Promise.all([command, follow]);
+      expect(fakes.get("a")!.prompts[1]).toContain(`direct post #${id}`);
+    } finally { unblock(); await room.stop(); }
+  });
   it("a seat's tag joins the end of the queue: what the human asked for is answered first", async () => {
     const { room, ui } = await openRoom({ a: ["@c what do you think?"], b: ["b here"], c: ["c answering a"] });
     await room.say("@a @b go");

@@ -25,7 +25,7 @@ export type ThoughtMode = "brief" | "full" | "off";
 const THOUGHT_BRIEF = 110;
 
 export const HELP = `commands:
-  <text>                 say something; every seat answers in order
+  <text>                 say something according to the current /wake policy
   @seat <text>           say something to one seat (several: @a @b)
   <empty line> or /next  another round with no new message
   /parallel <text>      switch mode, then send <text> (also /sequential)

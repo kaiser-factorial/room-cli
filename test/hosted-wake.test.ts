@@ -127,6 +127,17 @@ describe("hosted wake protocol", () => {
     expect(await claim(b.token)).toMatchObject({ id: reply.id, reason: "direct" });
   });
 
+  it("informs a replaced team without waking it for its successor's assignment", async () => {
+    const { hub, claim } = await lab();
+    const a = hub.join("A", { wake }), b = hub.join("B", { wake }), c = hub.join("C", { wake });
+    const old = hub.coordinate({ kind: "assign", owner: "A", reviewers: ["B"], text: "first" });
+    const next = hub.coordinate({ kind: "assign", id: old.id, owner: "C", text: "second @A" });
+    expect(await claim(a.token)).toBeUndefined();
+    expect(await claim(b.token)).toBeUndefined();
+    expect(await claim(c.token)).toMatchObject({ id: next.id, reason: "assignment" });
+    expect(hub.read(a.token).find(m => m.id === next.id)?.to).toContain("A");
+  });
+
   it("coalesces bursts, leaves the inbox alone and emits only the Claude channel contract", async () => {
     const { hub, agent, events, dir } = await lab();
     const a = agent();

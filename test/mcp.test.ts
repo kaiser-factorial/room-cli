@@ -118,6 +118,58 @@ async function openRoom(scripts: Record<string, Reply[]>, cwd = tmp(), git = fal
 const said = (room: Room) => room.transcript.entries.filter((e) => e.kind === "message").map((e) => `${e.from}: ${e.text}`);
 
 describe("room MCP tools", () => {
+  it.each(["preview", "inbox"])("rechecks %s before waking a busy peer for a burst of directed posts", async (read) => {
+    let ready!: () => void, posted!: () => void;
+    const started = new Promise<void>(r => ready = r);
+    const sent = new Promise<void>(r => posted = r);
+    let received = "";
+    const { room, fakes } = await openRoom({
+      a: [async (_p, call) => {
+        ready();
+        await sent;
+        received = await call(read);
+        return "[pass]";
+      }, "follow-up"],
+      b: [async (_p, call) => {
+        await started;
+        await call("post", { text: "@a check this" });
+        await call("post", { text: "@a and this" });
+        posted();
+        return "[pass]";
+      }],
+    });
+    try {
+      room.setRoomMode("parallel");
+      room.opts.postGapMs = 0;
+      await room.say("@a @b start");
+      expect(received).toContain("@a and this");
+      const prompts = fakes.get("a")!.prompts;
+      expect(prompts).toHaveLength(read === "preview" ? 2 : 1);
+      if (read === "preview") expect(prompts[1]).toMatch(/check this[\s\S]*and this/);
+      else expect(room.who()).toContain("direct · covered");
+    } finally { posted(); await room.stop(); }
+  });
+
+  it("sends an untagged mid-turn reply only to the original seat", async () => {
+    let re = 0;
+    const { room, fakes } = await openRoom({
+      a: ["first", "second"],
+      b: [async (_p, call) => {
+        await call("post", { text: "one more thing", re });
+        return "[pass]";
+      }], c: [],
+    });
+    try {
+      await room.wakeSeat("a");
+      re = room.transcript.last;
+      await room.wakeSeat("b");
+      expect(fakes.get("a")!.prompts).toHaveLength(2);
+      expect(fakes.get("a")!.prompts[1]).toContain("one more thing");
+      expect(fakes.get("c")!.prompts).toHaveLength(0);
+      expect(room.history({ thread: re })).toContain("[b] → a");
+    } finally { await room.stop(); }
+  });
+
   it("binds structured reports to the active seat and tracks revisions through a real endpoint", async () => {
     const replies: string[] = [];
     let id = 0;

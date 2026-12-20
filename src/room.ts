@@ -30,20 +30,21 @@ import {
 } from "./git.js";
 import { actionMessage, HOST, rosterLine, statusText, type Person, type SharedMessage } from "./coordination/model.js";
 import { annotated, continuation, historyPage, receipt, render, type HistoryOptions } from "./coordination/history.js";
-import { managedRosterEntry, managedSeat, pendingFor, reminders, sharedEntries, sharedEntry, turnTargets } from "./coordination/managed.js";
+import { managedRosterEntry, managedSeat, pendingFor, reminders, sharedEntries, sharedEntry } from "./coordination/managed.js";
+import { addressedWake, checkIn, directedPlan, replyAudience, untaggedAudience, type WakeMode } from "./coordination/wake.js";
 import { buildStamp } from "./build-info.js";
 import { finalActions } from "./coordination/commands.js";
 import { assertManagedWorktreePath, assertManagedWorktreeRoot } from "./managed-worktrees.js";
 import { emptyPolicy, makeDecider, type Action, type HumanChoice, type Policy, type SeatPolicy } from "./permissions.js";
 import { BACKGROUND, buildPreamble, LAND, PASS, roleList, rolePrompt } from "./preamble.js";
-import { humanTags, parseAddress, scanMentions } from "./scheduler.js";
+import { humanTags, parseAddress } from "./scheduler.js";
 import { describeError, withTimeout } from "./seat/acp.js";
 import { createSeat } from "./seat/index.js";
 import { pickAskMode } from "./seat/modes.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent } from "./seat/types.js";
 import { neutralizeLabels, renderDelta, Transcript, type Entry } from "./transcript.js";
 import { Activity } from "./activity.js";
-import { replyId, resolveReply } from "@kaiser-factorial/room-protocol";
+import { replyId, resolveReply, type WakeEvent } from "@kaiser-factorial/room-protocol";
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
 import { processStart, recordRoom } from "./history.js";
 import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } from "./discover.js";
@@ -96,8 +97,8 @@ export interface RoomOptions {
   mode?: RoomMode;
   /** Start in auto mode: tool calls no rule matches run without asking. A resumed room keeps its setting. */
   auto?: boolean;
-  /** Who an untagged human message wakes, for a new room: "all" (default) or "last". */
-  wake?: "last" | "all";
+  /** Native wake policy for a new room. Defaults to all. */
+  wake?: WakeMode;
   /** Seat-to-seat wakes per thread for a new room; null for no limit. */
   cap?: number | null;
   /** Posts a seat may make with the `post` tool in one turn. Default 3. */
@@ -130,8 +131,8 @@ export interface RoomState {
   auto?: boolean;
   /** A shell command that must pass in a seat's desk before its work lands (typecheck, tests). */
   landCheck?: string | null;
-  /** Who an untagged human message wakes: whoever spoke last (default), or every idle seat. */
-  wake?: "last" | "all";
+  /** Saved native wake policy. The pause and queued turns are process-local. */
+  wake?: WakeMode;
   /** Seat-to-seat wakes per thread; null for no limit. Default MAX_HANDOFFS. */
   cap?: number | null;
   /** Roles set with `/role`, over the roster's. `null`: no role. */
@@ -186,9 +187,8 @@ interface Thread {
   /** Human entry that started this thread, if any. */
   requestId?: number;
   queue: string[];
-  /** Seats queued solely by structured requests, so withdrawal can drop a
-   * pending turn without cancelling unrelated tags or a turn in progress. */
-  assignments: Map<string, Set<number>>;
+  /** Directed work backing a queued turn. Explicit rounds have no events. */
+  triggers: Map<string, WakeEvent[]>;
   answering: Set<string>;
   /** Seat-to-seat wakes so far, against the cap. */
   wakes: number;
@@ -272,6 +272,9 @@ export class Room {
   /** Conversations in flight: each human message starts one, and seats' tags extend it. */
   private readonly threads: Thread[] = [];
   private threadCount = 0;
+  private wakesPaused = false;
+  private readonly parked: Thread[] = [];
+  private readonly lastWake = new Map<string, { id: number; outcome: string }>();
   /** Seats whose turn is being set up (git work before the prompt), so nothing else starts them. */
   private readonly starting = new Set<string>();
   /** The room's MCP server, when seats get its tools. */
@@ -487,9 +490,36 @@ export class Room {
     this.opts.ui.status(role ? `${seat} is now the ${label}` : `${seat} has no role`);
   }
 
-  setWake(wake: "last" | "all"): void {
+  setWake(wake: WakeMode): void {
     this.state.wake = wake;
     this.saveState();
+  }
+
+  get wakeSummary(): string {
+    if (this.wakesPaused) return `paused · /wake resume to continue in ${this.state.wake ?? "all"} mode`;
+    return `${this.state.wake ?? "all"} · untagged messages wake ${untaggedAudience(this.state.wake)}`;
+  }
+
+  wakeSeat(name: string): Promise<RoundResult> {
+    const seat = this.seatNames.find(n => n.toLowerCase() === name.replace(/^@/, "").toLowerCase());
+    if (!seat || seat.toLowerCase() === "all") throw new Error("Choose a seat from /who");
+    return this.say(checkIn(seat));
+  }
+
+  /** A pause belongs to this running scheduler. Do not strand an editor
+   * prompt waiting for another prompt to issue /wake resume. */
+  pauseWakes(paused: boolean): Promise<RoundResult> {
+    this.wakesPaused = paused;
+    const resumed = paused ? [] : this.parked.splice(0);
+    const waiting = resumed.map(t => new Promise<RoundResult>(resolve => { t.resolve = resolve; }));
+    this.threads.push(...resumed);
+    this.pump();
+    return Promise.all(waiting).then(rounds => ({ cancelled: rounds.some(r => r.cancelled) }));
+  }
+
+  private noteWake(seat: string, event: WakeEvent | undefined, state: string): void {
+    if (!event || (this.lastWake.get(seat)?.id ?? 0) > event.id) return;
+    this.lastWake.set(seat, { id: event.id, outcome: `${event.reason} · ${state}` });
   }
 
   setAuto(on: boolean): void {
@@ -685,10 +715,15 @@ export class Room {
     if (known.length && !known.some((c) => c.name === word)) {
       throw new Error(`${name} has no /${word}; it offers ${known.map((c) => `/${c.name}`).join(", ")}`);
     }
-    const r = await this.collectTurn(name, `/${cmd}`, () => undefined);
-    if (r.failure) throw new Error(`${name} /${word}: ${r.failure}`);
-    this.transcript.append("room", "system", `${this.opts.human} ran /${cmd} on ${name}.`);
-    return r.text.trim();
+    try {
+      const r = await this.collectTurn(name, `/${cmd}`, () => undefined);
+      if (r.failure) throw new Error(`${name} /${word}: ${r.failure}`);
+      this.transcript.append("room", "system", `${this.opts.human} ran /${cmd} on ${name}.`);
+      return r.text.trim();
+    } finally {
+      // A peer may have addressed this seat during the harness command.
+      this.pump();
+    }
   }
 
   /** Open a seat on a harness session made outside the room: forked unless `fork: false`, else resumed in place. */
@@ -726,14 +761,18 @@ export class Room {
     this.checkReply(re);
     const { text: body } = parseAddress(text, this.seatNames);
     const tags = humanTags(text, this.seatNames);
-    const to = tags.all ? this.activeSeats().filter(x => !this.muted.has(x)) : tags.seats;
+    const parent = re && this.transcript.entries.find(e => e.id === re);
+    const to = tags.all ? ["all"] : parent && parent.kind === "message"
+      ? replyAudience(parent, HOST, this.people(), tags.seats, text) : tags.seats;
     const request = this.transcript.append(this.opts.human, "message", body, undefined, undefined, re, {
-      authorId: HOST, to, recipients: to.map(n => managedSeat(n).id),
+      authorId: HOST, to, recipients: (tags.all ? this.activeSeats().filter(x => !this.muted.has(x)) : to).map(n => managedSeat(n).id),
     });
+    const plan = directedPlan(sharedEntry(request), this.people(), this.transcript.entries);
+    if (!plan.targets.length && (this.wakesPaused || this.state.wake === "addressed")) return { cancelled: false };
     if (this.useDesks) void this.checkDirty();
-    for (const t of tags.seats) if (this.benched.has(t)) this.unbench(t);
+    for (const t of plan.targets) if (this.benched.has(t)) this.unbench(t);
     // `!`: interrupt a busy seat so it reads this now.
-    for (const t of tags.urgent) {
+    for (const t of this.wakesPaused ? [] : tags.urgent) {
       if (this.background.has(t)) {
         ui.status(`${t} is interrupted: its background work stops here, and it reads this now`);
         await this.stopBackground(t);
@@ -745,10 +784,12 @@ export class Room {
     }
     let wanted: string[];
     if (tags.all) wanted = this.activeSeats().filter((x) => !this.muted.has(x));
-    else if (tags.seats.length) wanted = tags.seats;
+    else if (plan.targets.length) wanted = plan.targets;
+    else if (re !== undefined) return { cancelled: false };
     else if (this.state.wake !== "last" || !this.lastSpeaker()) wanted = this.activeSeats().filter((x) => !this.muted.has(x));
     else wanted = [this.lastSpeaker()!];
     for (const t of wanted.filter((x) => this.background.has(x))) {
+      this.noteWake(t, plan.event, "background");
       ui.status(`${t} is working in the background; it reads this when it finishes (@${t}! to interrupt)`);
     }
     wanted = wanted.filter((x) => !this.background.has(x) && !this.benched.has(x));
@@ -757,7 +798,7 @@ export class Room {
       return { cancelled: false };
     }
     // An interrupt jumps the line: the seats it names answer before other threads go on.
-    return this.startThread(wanted, tags.urgent.some((u) => wanted.includes(u)), request.id);
+    return this.startThread(wanted, tags.urgent.some((u) => wanted.includes(u)), request.id, plan.event);
   }
 
   /**
@@ -766,6 +807,10 @@ export class Room {
    * new since.
    */
   async continueRound(seats?: string[]): Promise<RoundResult> {
+    if (this.wakesPaused) {
+      this.opts.ui.status("Wakes paused. Use /wake resume to continue.");
+      return { cancelled: false };
+    }
     const wanted = seats && seats.length ? seats : this.activeSeats().filter((s) => !this.passedWithNothingNew(s));
     if (wanted.length === 0) {
       this.opts.ui.status("everyone passed and nothing is new; say something to continue");
@@ -779,7 +824,7 @@ export class Room {
     const entries = this.transcript.entries;
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
-      if (!e.action && (e.kind === "message" || e.kind === "pass") && this.seatNames.includes(e.from) && this.activeSeats().includes(e.from)) return e.from;
+      if (!e.action && (e.kind === "message" || e.kind === "pass") && !this.muted.has(e.from) && this.activeSeats().includes(e.from)) return e.from;
     }
     return undefined;
   }
@@ -803,7 +848,7 @@ export class Room {
 
   /** Seats queued to answer, in the order they will, across threads. */
   get queued(): string[] {
-    return [...new Set(this.threads.flatMap((t) => t.queue))];
+    return [...new Set([...this.parked, ...this.threads].flatMap((t) => t.queue))];
   }
 
   /** Seat-to-seat wakes allowed per thread before the room pauses it; null for no limit. */
@@ -819,7 +864,7 @@ export class Room {
     this.state.cap = value;
     this.saveState();
     if (!release) return;
-    for (const t of this.threads) {
+    for (const t of [...this.parked, ...this.threads]) {
       for (const s of t.held.splice(0)) if (!t.queue.includes(s)) t.queue.push(s);
     }
     this.pump();
@@ -831,9 +876,11 @@ export class Room {
    * Background work goes on (`/stop` ends that).
    */
   async cancel(): Promise<void> {
+    this.threads.push(...this.parked.splice(0));
     if (!this.threads.length) return;
     for (const t of this.threads) {
       t.cancelled = true;
+      for (const [name, events] of t.triggers) this.noteWake(name, events.at(-1), "cancelled");
       t.queue.length = 0;
       t.held.length = 0;
     }
@@ -845,9 +892,12 @@ export class Room {
 
   // ---- threads: who answers, in what order ----
 
-  private startThread(queue: string[], first = false, requestId?: number, assignmentId?: number): Promise<RoundResult> {
+  private startThread(queue: string[], first = false, requestId?: number, event?: WakeEvent): Promise<RoundResult> {
     const { thread, done } = this.newThread(queue, requestId);
-    if (assignmentId) for (const seat of queue) thread.assignments.set(seat, new Set([assignmentId]));
+    if (event) for (const seat of queue) {
+      thread.triggers.set(seat, [event]);
+      this.noteWake(seat, event, "queued");
+    }
     if (first) this.threads.unshift(...this.threads.splice(this.threads.indexOf(thread), 1));
     this.pump();
     return done;
@@ -860,7 +910,7 @@ export class Room {
       id: ++this.threadCount,
       requestId,
       queue: [...new Set(queue)],
-      assignments: new Map(),
+      triggers: new Map(),
       answering: new Set(),
       wakes: 0,
       held: [],
@@ -872,6 +922,18 @@ export class Room {
     };
     this.threads.push(thread);
     return { thread, done };
+  }
+
+  /** Recheck at the point of dispatch. Another thread or a mid-turn inbox
+   * read may have covered the entire burst while this seat was busy. */
+  private pendingTrigger(seat: string, events: WakeEvent[]): WakeEvent | undefined {
+    const cursor = this.cursor(seat);
+    const entries = this.transcript.entries;
+    return events.findLast(event => {
+      if (event.id <= cursor) return false;
+      const post = entries.findLast(e => e.id === event.id);
+      return post && addressedWake(sharedEntry(post), managedSeat(seat).id, entries);
+    });
   }
 
   /**
@@ -889,12 +951,17 @@ export class Room {
       const batch: string[] = [];
       // A parallel batch is recorded and landed in roster order, whoever finishes first.
       let prev: Promise<void> = Promise.resolve();
-      while (t.queue.length && (parallel || t.answering.size === 0)) {
+      while (!this.wakesPaused && t.queue.length && (parallel || t.answering.size === 0)) {
         if (shared && this.answeringCount() > 0) break;
         const i = t.queue.findIndex((s) => !this.active.has(s) && !this.starting.has(s) && !this.background.has(s));
         if (i < 0) break;
         const [seat] = t.queue.splice(i, 1);
-        t.assignments.delete(seat);
+        const triggers = t.triggers.get(seat);
+        t.triggers.delete(seat);
+        if (triggers && (this.benched.has(seat) || !this.pendingTrigger(seat, triggers))) {
+          this.noteWake(seat, triggers.at(-1), this.benched.has(seat) ? "benched" : "covered");
+          continue;
+        }
         batch.push(seat);
         if (parallel) {
           if (batch.length === 1) this.opts.ui.status(`parallel round: ${[seat, ...t.queue.filter((s) => !this.active.has(s) && !this.background.has(s))].join(", ")}`);
@@ -902,12 +969,13 @@ export class Room {
         }
         let done!: () => void;
         const mine = new Promise<void>((r) => (done = r));
-        this.beginTurn(t, seat, parallel, parallel ? { wait: prev, done } : undefined);
+        this.beginTurn(t, seat, parallel, triggers, parallel ? { wait: prev, done } : undefined);
         prev = mine;
         if (!parallel) break;
       }
-      if (!t.queue.length && t.answering.size === 0 && t.pending === 0) {
+      if ((!t.queue.length || this.wakesPaused) && t.answering.size === 0 && t.pending === 0) {
         this.threads.splice(this.threads.indexOf(t), 1);
+        if (t.queue.length && !t.cancelled) this.parked.push(t);
         t.resolve({ cancelled: t.cancelled });
       }
     }
@@ -917,7 +985,7 @@ export class Room {
     return [...this.active, ...this.starting].filter((n) => !this.background.has(n)).length;
   }
 
-  private beginTurn(t: Thread, seat: string, parallel: boolean, order?: { wait: Promise<void>; done: () => void }): void {
+  private beginTurn(t: Thread, seat: string, parallel: boolean, triggers?: WakeEvent[], order?: { wait: Promise<void>; done: () => void }): void {
     t.answering.add(seat);
     this.starting.add(seat);
     // Another seat is already answering: this one's output goes to the side, so neither splits the other.
@@ -930,16 +998,20 @@ export class Room {
           await this.syncBase();
           await this.retryLands();
         } else if (this.useGit) await this.withTrunk(() => this.commitHumanChanges(`changes before ${seat}'s turn`));
-        if (t.cancelled) return;
+        if (t.cancelled) {
+          this.noteWake(seat, triggers?.at(-1), "cancelled");
+          return;
+        }
         const { ui } = this.opts;
         const emit = (ev: SeatEvent) => (alongside && ui.sideEvent ? ui.sideEvent(seat, ev) : ui.seatEvent(seat, ev));
-        const entry = await this.runTurn(seat, { emit, parallel, cancelled: () => t.cancelled, after: order?.wait, requestId: t.requestId });
+        const entry = await this.runTurn(seat, { emit, parallel, cancelled: () => t.cancelled, after: order?.wait, requestId: t.requestId, triggers });
         const cut = this.interrupted.delete(seat) && entry?.text.endsWith(`(interrupted by ${this.opts.human})`);
         if (entry?.kind === "message" && !cut && !t.cancelled && !this.stopped) {
           if (!entry.action) this.maybeBackground(seat, entry.text);
           this.routeEntry(seat, entry, t);
         }
       } catch (err) {
+        this.noteWake(seat, triggers?.at(-1), "failed");
         this.opts.ui.status(`${seat}: ${(err as Error).message}`);
       } finally {
         if (alongside) this.opts.ui.sideEnd?.(seat);
@@ -951,35 +1023,38 @@ export class Room {
     })();
   }
 
-  /**
-   * A seat's reply tags others: they join the end of its thread's queue. A
-   * tag is `@name` (or `@all`) on the reply's first or last line; one in the
-   * middle is a citation ("as @grok said"), so a seat cannot steer the room
-   * from inside its prose. A seat mid-turn is not woken again: the message
-   * waits in its unread part. Seat-to-seat wakes stop at the cap, and two
-   * seats volleying short replies are paused.
-   */
-  private replyTargets(from: string, text: string): string[] {
-    const lines = text.split("\n").filter((l) => l.trim());
-    const edges = lines.length <= 2 ? lines.join("\n") : `${lines[0]}\n${lines[lines.length - 1]}`;
-    const all = /(?:^|[\s(,;:>"'*_])@all\b/i.test(edges.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " "));
-    let mentions = scanMentions(edges, [...this.seatNames, this.opts.human]).filter((m) => m !== from);
-    if (all) mentions = [...new Set([...mentions, ...this.activeSeats().filter((s) => s !== from && !this.muted.has(s))])];
-    return mentions;
+  /** Only edge tags are requests. Keep fence boundaries intact while
+   * filtering code so a tag in an unfinished example cannot launch a turn. */
+  private replyRouting(seat: string, text: string, re?: number) {
+    const people = this.people();
+    const authorId = managedSeat(seat).id;
+    const lines = text.replace(/```[\s\S]*?(?:```|$)/g, " [code] ").split("\n").filter(l => l.trim());
+    const edges = lines.length <= 2 ? lines.join("\n") : `${lines[0]}\n${lines.at(-1)}`;
+    const tags = humanTags(edges, people.map(p => p.name));
+    const parent = re && this.transcript.entries.find(e => e.id === re);
+    const targets = tags.all ? ["all"] : parent && parent.kind === "message"
+      ? replyAudience(parent, authorId, people, tags.seats, edges) : tags.seats;
+    const to = targets.filter(n => n !== seat);
+    const names = tags.all ? this.activeSeats().filter(s => s !== seat && !this.muted.has(s)) : to;
+    const recipients = names.map(n => people.find(p => p.name === n)!.id);
+    return { authorId, to, recipients };
   }
 
   private routeEntry(from: string, entry: Entry, thread?: Thread): void {
-    const targets = entry.action
-      ? turnTargets(sharedEntry(entry), this.people(), sharedEntries(this.transcript.entries))
-      : entry.to ?? [];
+    const people = this.people();
+    const { targets, event } = directedPlan(sharedEntry(entry), people, this.transcript.entries);
+    // Native broadcast rounds are explicit scheduler requests. Never turn
+    // them into a directed wake for a hosted listener or a busy peer.
+    if (!entry.action && entry.to?.includes("all") && this.state.wake !== "addressed" && !this.wakesPaused) {
+      for (const p of people) if (entry.recipients?.includes(p.id)) targets.push(p.name);
+    }
     if (!targets.length) return;
     const t = thread ?? this.threads.find(x => x.answering.has(from)) ?? this.newThread([]).thread;
-    const assignmentId = entry.action?.kind === "assign" ? entry.id : entry.action?.kind === "result" ? entry.re : undefined;
-    this.routeTargets(t, from, entry.text, targets, assignmentId);
+    if (!t.cancelled) this.routeTargets(t, from, entry.text, targets, event);
     if (!thread) this.pump();
   }
 
-  private routeTargets(t: Thread, from: string, text: string, mentions: string[], assignmentId?: number): void {
+  private routeTargets(t: Thread, from: string, text: string, mentions: string[], event?: WakeEvent): void {
     const { ui } = this.opts;
     for (const m of mentions) {
       if (m === this.opts.human) {
@@ -987,29 +1062,38 @@ export class Room {
         continue;
       }
       if (this.benched.has(m)) {
+        this.noteWake(m, event, "benched");
         ui.status(`${from} → ${m}, but ${m} is benched; @${m} to bring it back`);
         continue;
       }
       if (this.background.has(m)) {
+        this.noteWake(m, event, "background");
         ui.status(`${from} → ${m}, but ${m} is working in the background; it reads this when it finishes`);
         continue;
       }
-      if (this.active.has(m) || this.starting.has(m)) {
-        ui.status(`${from} → ${m}, who is mid-turn; it reads this next time`);
+      const busy = this.active.has(m) || this.starting.has(m);
+      if (busy && !event) continue;
+      if (event && this.cursor(m) >= event.id) {
+        this.noteWake(m, event, "covered");
         continue;
       }
-      const queued = t.queue.includes(m) || t.held.includes(m);
-      if (!assignmentId) t.assignments.delete(m);
-      else if (!queued) t.assignments.set(m, new Set([assignmentId]));
-      else t.assignments.get(m)?.add(assignmentId);
+      const held = t.held.includes(m);
+      const queued = t.queue.includes(m) || held;
+      if (!event) t.triggers.delete(m);
+      else if (!queued) t.triggers.set(m, [event]);
+      else t.triggers.get(m)?.push(event);
+      this.noteWake(m, event, held ? "held" : queued && !t.triggers.has(m) ? "included in queued turn" : "queued");
       if (queued) continue;
+      if (busy) ui.status(`${from} → ${m}, who is mid-turn. Will check again when idle.`);
       const cap = this.cap;
       if (cap !== null && t.wakes >= cap * CEILING) {
+        this.noteWake(m, event, "held");
         t.held.push(m);
         ui.status(`${from} → ${m}, held: ${t.wakes} seat-to-seat wakes this thread, the most even a moderator can allow (/cap +10 to go on)`);
         continue;
       }
       if (cap !== null && t.wakes >= cap + t.bonus) {
+        this.noteWake(m, event, "held");
         if (this.moderator) this.consult(t, { kind: "cap", from, to: m, detail: `${t.wakes} seat-to-seat wakes this thread (cap ${cap})`, recent: this.recent() }, text);
         else {
           t.held.push(m);
@@ -1018,6 +1102,7 @@ export class Room {
         continue;
       }
       if (this.volleying(t, from, m, text)) {
+        this.noteWake(m, event, "held");
         if (this.moderator) this.consult(t, { kind: "echo", from, to: m, detail: `${from} and ${m} have traded short replies four times running`, recent: this.recent() }, text);
         else {
           t.held.push(m);
@@ -1132,7 +1217,12 @@ export class Room {
       ui.status(`${name} is mid-turn; send it to the background after`);
       return false;
     }
-    for (const t of this.threads) t.queue.splice(0, t.queue.length, ...t.queue.filter((s) => s !== name));
+    for (const t of [...this.parked, ...this.threads]) {
+      if (!t.queue.includes(name)) continue;
+      t.queue = t.queue.filter(s => s !== name);
+      this.noteWake(name, t.triggers.get(name)?.at(-1), "background");
+      t.triggers.delete(name);
+    }
     if (from === "human") this.transcript.append(this.opts.human, "message", `@${name} (in the background) ${task}`, undefined, undefined, undefined,
       { authorId: HOST, to: [name], recipients: [managedSeat(name).id] });
     else this.transcript.append("room", "system", `${name} went on working in the background: ${task}`);
@@ -1191,9 +1281,9 @@ export class Room {
       await this.closeTurn(name, entry, result.text);
     }
     this.saveState();
-    if (!this.stopped && entry.kind === "message") {
-      if (entry.action) this.routeEntry(name, entry);
-      else this.maybeBackground(name, entry.text);
+    if (!this.stopped && entry.kind === "message" && result.stopReason !== "cancelled") {
+      if (!entry.action) this.maybeBackground(name, entry.text);
+      this.routeEntry(name, entry);
     }
   }
 
@@ -1229,16 +1319,17 @@ export class Room {
     return false;
   }
 
-  private buildPrompt(name: string, parallel: boolean, requestId?: number): string {
+  private buildPrompt(name: string, parallel: boolean, requestId?: number, wake?: WakeEvent): string {
     const config = this.configOf(name);
     const first = this.state.cursors[name] === undefined;
     let delta = this.transcript.since(this.state.cursors[name] ?? 0);
     let handoff = "";
     if (this.lease && first && this.freshSessions.has(name) && delta.length) {
-      // The human message that started this thread belongs to this turn. Keep
-      // it intact while bounding the earlier conversation history.
-      const currentRequest = delta.find((entry) => entry.id === requestId && entry.from === this.opts.human && entry.kind === "message");
-      const history = currentRequest ? delta.filter((entry) => entry.id !== currentRequest.id) : delta;
+      // Preserve both the initiating request and the specific handoff that
+      // woke this seat, even if more posts arrived while delivery was paused.
+      const required = delta.filter(e => e.kind === "message" &&
+        (e.id === wake?.id || (e.id === requestId && e.from === this.opts.human)));
+      const history = delta.filter(e => !required.includes(e));
       const recent: Entry[] = [];
       let bytes = 0;
       for (const entry of [...history].reverse()) {
@@ -1248,7 +1339,7 @@ export class Room {
         recent.unshift(trimmed);
         bytes += size;
       }
-      delta = currentRequest ? [...recent, currentRequest].sort((a, b) => a.id - b.id) : recent;
+      delta = [...recent, ...required].sort((a, b) => a.id - b.id);
       const firstId = delta[0]?.id ?? 0;
       const pins = this.listPins();
       handoff = `[room]: This is the same conversation, now working in ${this.opts.cwd}. Prior project paths and commits are historical context, not files in this project. ` +
@@ -1266,6 +1357,7 @@ export class Room {
       linked: this.linked,
       landCheck: this.state.landCheck ?? undefined,
       tools: this.withTools.has(name),
+      wake: this.state.wake,
       skills: this.withTools.has(name) ? this.sharedSkills.length : 0,
     });
     // A resumed seat keeps the instructions its session began with; when the room's have changed since, it gets the new ones.
@@ -1291,6 +1383,7 @@ export class Room {
     return (
       preamble +
       (handoff ? `${handoff}\n---\n\n` : "") +
+      (wake ? `[room]: ${name}, this turn follows ${wake.reason === "direct" ? "direct post" : wake.reason} #${wake.id}.\n\n` : "") +
       note +
       (cut ? `${cut}\n\n` : "") +
       reminders(sharedEntries(this.transcript.entries.filter(e => e.action)), name, delta) +
@@ -1439,19 +1532,29 @@ export class Room {
 
   async runTurn(
     name: string,
-    how: { emit?: (ev: SeatEvent) => void; parallel?: boolean; cancelled?: () => boolean; after?: Promise<void>; requestId?: number } = {},
+    how: { emit?: (ev: SeatEvent) => void; parallel?: boolean; cancelled?: () => boolean; after?: Promise<void>; requestId?: number; triggers?: WakeEvent[] } = {},
   ): Promise<Entry | undefined> {
     const { ui } = this.opts;
     if (!this.seats.has(name)) throw new Error(`no such seat: ${name}`);
     if (this.useDesks) await this.syncDesk(name);
+    const headBefore = this.useGit ? await headSha(this.opts.cwd).catch(() => undefined) : undefined;
     // A cancel that came during the git work above: the seat never starts.
-    if (how.cancelled?.()) return undefined;
-    const prompt = this.buildPrompt(name, Boolean(how.parallel), how.requestId);
+    if (how.cancelled?.() || this.stopped) {
+      this.noteWake(name, how.triggers?.at(-1), "cancelled");
+      return undefined;
+    }
+    const wake = how.triggers && this.pendingTrigger(name, how.triggers);
+    if (how.triggers && !wake) {
+      this.noteWake(name, how.triggers.at(-1), "superseded");
+      return undefined;
+    }
+    this.noteWake(name, wake, "running");
+    const prompt = this.buildPrompt(name, Boolean(how.parallel), how.requestId, wake);
     const snapshot = this.transcript.last;
     this.reading.set(name, snapshot);
     this.posts.delete(name);
-    const headBefore = this.useGit ? await headSha(this.opts.cwd).catch(() => undefined) : undefined;
     const result = await this.collectTurn(name, prompt, how.emit ?? ((ev) => ui.seatEvent(name, ev)));
+    this.noteWake(name, wake, result.failure ? "failed" : result.stopReason === "end_turn" ? "turn finished" : result.stopReason ?? "ended");
     await how.after;
     const entry = this.recordTurn(name, result);
     if (displayPass(entry, result)) ui.pass?.(name);
@@ -1807,12 +1910,6 @@ export class Room {
     return [{ id: HOST, name: this.opts.human }, ...this.seatNames.map(managedSeat)];
   }
 
-  private replyRouting(seat: string, text: string) {
-    const to = this.replyTargets(seat, text);
-    const recipients = this.people().filter(p => to.includes(p.name)).map(p => p.id);
-    return { authorId: managedSeat(seat).id, to, recipients };
-  }
-
   private prepare(args: Record<string, unknown>, seat?: string) {
     const actor = seat ? managedSeat(seat) : { id: HOST, name: this.opts.human };
     return actionMessage(this.transcript.last + 1, args, actor, this.people(), sharedEntries(this.transcript.entries), this.listPins());
@@ -1825,12 +1922,18 @@ export class Room {
       if (pins.some(p => p.id === m.re)) this.savePins(pins.filter(p => p.id !== m.re));
     }
     if (m.re && (m.action?.kind === "cancel" || m.action?.kind === "assign")) {
-      for (const t of this.threads) {
-        for (const [target, ids] of t.assignments) {
-          if (!ids.delete(m.re) || ids.size) continue;
-          t.assignments.delete(target);
-          t.queue = t.queue.filter(n => n !== target);
-          t.held = t.held.filter(n => n !== target);
+      for (const t of [...this.parked, ...this.threads]) {
+        for (const [target, events] of t.triggers) {
+          const kept = events.filter(e => e.id !== m.re &&
+            !(e.reason === "result" && this.transcript.entries.findLast(p => p.id === e.id)?.re === m.re));
+          if (kept.length === events.length) continue;
+          this.noteWake(target, events.findLast(e => !kept.includes(e)), "superseded");
+          if (kept.length) t.triggers.set(target, kept);
+          else {
+            t.triggers.delete(target);
+            t.queue = t.queue.filter(n => n !== target);
+            t.held = t.held.filter(n => n !== target);
+          }
         }
       }
     }
@@ -1842,16 +1945,18 @@ export class Room {
   coordinate(args: Record<string, unknown>): { message: SharedMessage; done: Promise<RoundResult> } {
     const message = this.prepare(args);
     this.recordAction(message);
-    const targets = turnTargets(message, this.people(), sharedEntries(this.transcript.entries));
+    const { targets, event } = directedPlan(message, this.people(), this.transcript.entries);
     for (const seat of targets) {
       if (this.benched.has(seat)) this.unbench(seat);
-      if (this.background.has(seat)) this.opts.ui.status(`${seat} is in the background. @${seat}! to interrupt.`);
+      if (this.background.has(seat)) {
+        this.noteWake(seat, event, "background");
+        this.opts.ui.status(`${seat} is in the background. @${seat}! to interrupt.`);
+      }
     }
     const wanted = targets.filter(s => !this.background.has(s));
     if (wanted.length) {
       if (this.useDesks) void this.checkDirty();
-      const id = message.action?.kind === "assign" ? message.id : message.re;
-      return { message, done: this.startThread(wanted, false, message.id, id) };
+      return { message, done: this.startThread(wanted, false, message.id, event) };
     }
     return { message, done: Promise.resolve({ cancelled: false }) };
   }
@@ -1946,7 +2051,7 @@ export class Room {
     const wait = mine.at + gap - Date.now();
     if (wait > 0) throw new Error(`Not posted: one post every ${Math.round(gap / 1000)}s; try again in ${Math.ceil(wait / 1000)}s, or keep working.`);
     const entry = message ? this.recordAction(message, seat)
-      : this.transcript.append(seat, "message", text, undefined, this.state.contextIds?.[seat], re, this.replyRouting(seat, text));
+      : this.transcript.append(seat, "message", text, undefined, this.state.contextIds?.[seat], re, this.replyRouting(seat, text, re));
     this.posts.set(seat, { count: mine.count + 1, at: Date.now(), text: key });
     const { ui } = this.opts;
     const display = re !== undefined ? `#${entry.id} ↳ #${re} ${text}` : message ? `#${entry.id} ${text}` : text;
@@ -1969,7 +2074,13 @@ export class Room {
             : queued.includes(s)
               ? `queued (${queued.indexOf(s) + 1})`
               : "idle";
-      return managedRosterEntry(messages, s, this.cursor(s), state + (this.muted.has(s) ? ", muted" : ""), this.roleOf(s));
+      const row = managedRosterEntry(messages, s, this.cursor(s), state + (this.muted.has(s) ? ", muted" : ""), this.roleOf(s));
+      row.wake = {
+        adapter: this.configOf(s).adapter,
+        state: this.wakesPaused ? "paused" : this.benched.has(s) ? "benched" : this.background.has(s) ? "background" : "ready",
+        last: this.lastWake.get(s),
+      };
+      return row;
     });
   }
 
@@ -1987,7 +2098,7 @@ export class Room {
     const cap = this.cap;
     const heading = [
       `Room "${this.opts.name}", ${this.opts.human} is the human.`,
-      `mode ${this.state.mode}; untagged messages wake ${this.state.wake === "last" ? "whoever spoke last" : "everyone"}; ` +
+      `mode ${this.state.mode}; wake ${this.wakeSummary}; ` +
         `seat-to-seat wakes per thread: ${cap === null ? "no limit" : cap}` +
         (this.useDesks ? `; trunk ${this.state.branch}` : "") +
         (this.state.landCheck ? `; landing check: ${this.state.landCheck}` : "") +

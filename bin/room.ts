@@ -36,6 +36,7 @@ import { listVerifiedHubs, probeHub, readHubFile, readHostedTranscript } from ".
 import { JoinServer, runJoinServer } from "../src/hub/join.js";
 import { connections } from "../src/hub/client.js";
 import { runParticipant } from "../src/hub/participant.js";
+import type { WakeMode } from "../src/coordination/wake.js";
 import { runLocalWake } from "../src/hub/local-wake.js";
 import { runCompanion } from "../src/hub/companion.js";
 import { runHook } from "../src/hub/hook.js";
@@ -167,7 +168,7 @@ function roomOptions(cmd: Command): Command {
     .option("--no-desks", "seats share one working directory instead of a worktree each")
     .option("--parallel", "start in parallel discussion mode")
     .option("--auto", "tool calls run without asking you, except deny and ask rules")
-    .option("--wake <who>", "who an untagged message wakes: last (whoever spoke last) or all")
+    .option("--wake <who>", "wake policy (all, last or addressed)")
     .option("--cap <n>", "seat-to-seat wakes per thread before the room pauses it (a number, or off)")
     .option("--moderator <who>", "who decides when a limit trips: auto (OpenRouter if OPENROUTER_API_KEY, else you), you, off, or an OpenRouter model id")
     .option("--land-check <command>", "a command that must pass in a seat's desk before its work lands, e.g. \"pnpm typecheck && pnpm test\"")
@@ -193,10 +194,10 @@ function withSessions(seats: SeatConfig[], pairs: string[] | undefined, inPlace?
   return seats.map((s) => (set.has(s.name) ? { ...s, session: set.get(s.name), fork: !inPlace } : s));
 }
 
-function wakeOpt(v: string | undefined): "last" | "all" | undefined {
-  if (v === undefined || v === "last" || v === "all") return v;
+function wakeOpt(v: string | undefined): WakeMode | undefined {
+  if (v === undefined || v === "last" || v === "all" || v === "addressed") return v;
   return withConfig(() => {
-    throw new ConfigError(`--wake takes last or all (got "${v}")`);
+    throw new ConfigError(`--wake takes last, all or addressed (got "${v}")`);
   });
 }
 
@@ -269,6 +270,9 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   };
   const moderator = opts.moderator ?? saved.moderator ?? "auto";
   const remember = (room: Room) => {
+    // Defaults never overwrite saved room choices, but an explicit resume
+    // flag should take effect before accepting the first message.
+    if (opts.wake !== undefined && base.wake && base.wake !== room.state.wake) room.setWake(base.wake);
     saveLastSetup({
       ...saved,
       seats: seats.map((s) => s.name),
@@ -558,7 +562,7 @@ program
   .option("--no-desks", "seats share one working directory instead of a worktree each")
   .option("--parallel", "new rooms start in parallel discussion mode")
   .option("--auto", "new rooms start in auto mode: tool calls run without asking, except deny and ask rules")
-  .option("--wake <who>", "who an untagged message wakes in new rooms: last or all")
+  .option("--wake <who>", "wake policy in new rooms (all, last or addressed)")
   .option("--cap <n>", "seat-to-seat wakes per thread in new rooms (a number, or off)")
   .option("--turn-timeout <seconds>", "per-turn timeout", "600")
   .action(async (names: string[], opts: Omit<StartOptions, "cwd">) => {

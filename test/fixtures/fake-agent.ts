@@ -57,6 +57,7 @@ const cfg = {
   stateDir: opt("--state-dir") ?? process.env.FAKE_AGENT_STATE ?? join(tmpdir(), "fake-agent-state"),
   strayReply: opt("--stray-reply"),
   mcpHttp: flag("--mcp-http"),
+  handoff: opt("--handoff"),
 };
 
 /** MCP servers each session was given; not persisted, as a real harness would re-read them on resume. */
@@ -151,6 +152,7 @@ async function runPrompt(sessionId: string, text: string, cx: Cx, signal: AbortS
   if (!s) throw new Error(`unknown session ${sessionId}`);
   s.history.push({ role: "user", text });
   const directives = [...text.matchAll(/^(?:\[[^\]\n]+\]: )?>> (\w+)(?: (.*))?$/gm)].map((m) => ({ verb: m[1], arg: m[2] ?? "" }));
+  if (cfg.handoff) directives.push({ verb: "say", arg: s.history.length === 1 ? `@${cfg.handoff} please continue` : "received" });
   // The doctor's real prompt: "Create a file named scratch.txt ... containing the single word hello ... reply ... done".
   const natural = /file named (\S+)[^\n]*?containing (?:the single word )?(\w+)/i.exec(text);
   if (directives.length === 0 && natural) directives.push({ verb: "edit", arg: `${natural[1]} ${natural[2]}` }, { verb: "say", arg: "done" });

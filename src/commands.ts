@@ -42,7 +42,7 @@ export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/pin", args: "[add <text>|list|remove <id>]", aliases: ["/pins"], description: "Keep human notes in the handoff to future sessions" },
   { name: "/cap", args: "[n|+n|off]", description: "Limit seat-to-seat wakes; +n releases held hand-offs" },
   { name: "/mod", args: "[off|you|auto|<model>]", description: "Choose the moderator for room limits" },
-  { name: "/wake", args: "all|last", description: "Who an untagged message wakes: everyone or the last speaker" },
+  { name: "/wake", args: "[all|last|addressed|pause|resume|@seat]", description: "Choose wake policy, pause or resume delivery, or check in with one seat" },
   { name: "/auto", args: "[on|off]", description: "Auto-approve tool calls except deny and ask rules" },
   { name: "/mode", args: "<seat> [id]", description: "Show or set a seat's session mode" },
   { name: "/unbench", args: "<seat>", description: "Bring back a seat benched after failing" },
@@ -187,9 +187,20 @@ export async function runCommand(room: Room, text: string, out: CommandOutput, o
     }
     case "/wake": {
       const [arg] = args;
-      if (arg === "last" || arg === "all") room.setWake(arg);
-      out(`  untagged messages wake: ${room.state.wake === "last" ? "whoever spoke last" : "every idle seat"} (@name for one, @all for everyone)`);
-      return;
+      if (args.length > 1) return out("  usage: /wake [all|last|addressed|pause|resume|@seat]");
+      if (arg === "last" || arg === "all" || arg === "addressed") room.setWake(arg);
+      else if (arg === "pause" || arg === "resume") {
+        const done = room.pauseWakes(arg === "pause");
+        onRound?.(done);
+      } else if (arg) {
+        try {
+          const done = room.wakeSeat(arg);
+          onRound?.(done);
+          if (!onRound) void done.catch(err => room.opts.ui.status((err as Error).message));
+          return out(`  Posted check-in #${room.transcript.last} for ${arg} · ${room.wakeSummary}`);
+        } catch (err) { return out(`  ${(err as Error).message}`); }
+      }
+      return out(`  Wake policy · ${room.wakeSummary}`);
     }
     case "/auto": {
       const arg = args[0];
@@ -211,7 +222,7 @@ export async function runCommand(room: Room, text: string, out: CommandOutput, o
         out(`  ${name.padEnd(8)} mode ${mode.padEnd(12)} session ${room.state.sessions[name] ?? "-"}${u ? `  context ${contextLine(u)}` : ""}${benched}`);
       }
       if (room.queued.length) out(`  next: ${room.queued.join(" → ")}`);
-      out(`  untagged messages wake: ${room.state.wake === "last" ? "whoever spoke last" : "every idle seat"}; seat-to-seat cap: ${room.cap ?? "off"}; moderator: ${room.moderator?.label ?? "off"}`);
+      out(`  wake ${room.wakeSummary} · seat-to-seat cap ${room.cap ?? "off"} · moderator ${room.moderator?.label ?? "off"}`);
       return;
     }
     case "/context": {

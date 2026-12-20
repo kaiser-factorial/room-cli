@@ -15,6 +15,7 @@ import type { McpServerEntry, Skill } from "../../discover.js";
 import { humanBytes } from "../../history.js";
 import { DEFAULT_MODERATOR_MODEL } from "../../moderator.js";
 import type { SeatConfig } from "../../seat/types.js";
+import { untaggedAudience } from "../../coordination/wake.js";
 import { maskKey, type Settings } from "../../settings.js";
 
 /** The global history has two kinds of rooms with different reopen semantics. */
@@ -243,10 +244,10 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         };
       }),
       {
-        label: `Untagged messages wake: ${draft.wake === "last" ? "whoever spoke last" : "everyone"}`,
+        label: `Untagged messages wake: ${untaggedAudience(draft.wake)}`,
         hint: "←→ or enter",
-        cycle: () => edit({ wake: draft.wake === "last" ? "all" : "last" }),
-        enter: () => edit({ wake: draft.wake === "last" ? "all" : "last" }),
+        cycle: () => edit({ wake: draft.wake === "last" ? "addressed" : draft.wake === "addressed" ? "all" : "last" }),
+        enter: () => edit({ wake: draft.wake === "last" ? "addressed" : draft.wake === "addressed" ? "all" : "last" }),
       },
       {
         label: `Seat-to-seat wakes per message: ${draft.cap === "off" ? "no limit" : (draft.cap ?? 6)}`,

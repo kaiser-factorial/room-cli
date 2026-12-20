@@ -47,7 +47,7 @@ export function storedMessage(m: HubMessage, raw: Partial<SharedMessage>): Share
 
 export interface RosterEntry {
   managed?: { state: string; cursor: number; lastAddressed?: number };
-  wake?: { adapter: string; state: "listening" | "registered" | "paused"; last?: { id: number; outcome: string; read: boolean } };
+  wake?: { adapter: string; state: "listening" | "registered" | "paused" | "ready" | "benched" | "background"; last?: { id: number; outcome: string; read?: boolean } };
   name: string;
   harness?: string;
   unread: number;
@@ -77,7 +77,7 @@ export function rosterLine(m: RosterEntry, me?: string): string {
     (m.managed?.lastAddressed ? ` · last addressed #${m.managed.lastAddressed}` : "") +
     (m.role ? ` · role ${m.role}` : "") +
     (m.wake ? ` · wake ${m.wake.adapter} ${m.wake.state}` : "") +
-    (last ? ` · #${last.id} ${last.outcome} (${last.read ? "read" : "unread"})` : "") +
+    (last ? ` · #${last.id} ${last.outcome}${last.read === undefined ? "" : last.read ? " (read)" : " (unread)"}` : "") +
     (m.contact ? ` · ${state ? "" : "idle · "}last contact ${when(m.contact)}` : "") +
     (m.lastPost ? ` · last post #${m.lastPost}` : "") +
     (m.lastAck ? ` · last ack #${m.lastAck.id}${m.lastAck.revision ? " for " + m.lastAck.revision : ""}` : "");
