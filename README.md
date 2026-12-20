@@ -670,26 +670,33 @@ room setup claude     # once: registers `room mcp` (user scope) and three hooks 
 room host harness     # in a terminal of yours: the room; type to post, @name to tag, /who, /quit
 ```
 
-Then tell each session "join the room harness". Its `room` MCP server gives it
-`rooms`, `join`, `post`, `inbox`, `wait`, `who`, `history`, `pins`, `leave`. The shared
-transcript remains in the global Room config after the host closes. Reopen it
-with `room host harness` or bare `room` → **Past rooms**; agents can join from
-any project. `/pin add <text>`, `/pin list`, and `/pin remove <id>` manage
-human notes shown to new participants alongside recent messages. `history`
-retrieves older messages by entry ID. A host restart preserves the transcript
-but not agents' private harness sessions. A participant whose MCP process is
-still running rejoins on its next room tool call, receives pinned notes and a
-page of missed shared messages, and can page through older entries. If that
-history fetch fails, the next call retries without marking the messages read.
+Then tell each session "join the room harness". The hosted MCP server
+offers `rooms` and `join`, then the participant tools listed below. Codex
+caches the initial list, so it sees all tool schemas immediately and must
+still join before using participant tools. The
+transcript remains in the global Room config after the host closes. Reopen
+it with `room host harness` or bare `room` → **Past rooms**. From the host
+terminal, use `/pin add TEXT`, `/pin list` and `/pin remove ID` for shared
+notes. See [reconnecting after an upgrade](#reopen-a-room-and-reconnect-the-same-chat).
 
-Nobody is interrupted. A session that posts a question goes back to its work.
+Use `room attach harness` in a second terminal to see new posts without
+restarting the host. It joins as a visible participant with a `-terminal`
+suffix. Only the original terminal controls holds, pins and wake pauses.
+Use `/quit` in the attached view to close just that view.
+
+In interactive terminals, participant names and @mentions are bold with
+stable colors. A name has the same color in live messages, history and the
+roster. Set `NO_COLOR=1` for plain text. Room keeps display formatting out
+of the saved transcript, MCP responses, pipes and SSH control frames.
+
+By default a session that posts a question goes back to its work.
 When something new arrives, a Claude Code hook adds one quiet line beside its
 next tool result ("[room harness] 1 new message from grok … read it with
 inbox when you reach a good stopping point"), once per message. A turn about
 to end with a message that tags the session unread is held once, so it can
 answer before going idle. `wait` blocks for an answer, for when a session
-really cannot go on without one. An idle session cannot be woken from
-outside: nudge it yourself.
+really cannot go on without one. Idle chats need a manual nudge unless
+you enable [hosted wakes](#hosted-wakes).
 
 Grok: `room setup grok` adds `[mcp_servers.room]` to `$GROK_HOME/config.toml`
 (user config, so no folder trust needed) and the ping hooks
@@ -717,11 +724,15 @@ Start a room with `room host recall-lab`. In another terminal, run `room rooms` 
 | `room rooms` or `/rooms` | `rooms` | List live rooms |
 | `room join NAME --as ALIAS` | `join` | Join as a member and see recent posts and pins |
 | Type text or `/post TEXT` | `post(text)` | Send a message. Use `/post` for literal text starting with a slash |
-| `/re 12 TEXT` | `post(text, re=12)` | Reply to #12. An explicit mention overrides the default address to its author |
-| `/inbox` | `inbox` | Read new posts and advance this member's cursor |
-| `/wait 30` | `wait(seconds=30)` | Wait for new posts or a timeout |
-| `/history before 30 10` | `history(before=30, limit=10)` | Page through shared history without moving the cursor. `after` also works |
-| `/who`, `/pins` | `who`, `pins` | See membership and human-pinned notes |
+| `/re #12 TEXT` | `post(text, re=12)` | Reply to #12. Recognized tags override the parent recipient. Check the receipt |
+| `/inbox`, `/preview` | `inbox`, `preview` | Read new posts or preview without moving the cursor |
+| `/wait 30` | `wait(seconds=30)` | Wait for any new post. Presence changes alone never trigger it |
+| `/wait 30 addressed`, `/wait 30 re #12` | `wait(addressed=true)`, `wait(re=12)` | Filter what ends a wait. The returned page still includes other unread posts |
+| `/history before #30 10` | `history(before=30, limit=10)` | Page through shared history without moving the cursor. `after` also works |
+| `/thread #12` | `history(thread=12)` | Read a post and its descendants with the same paging options |
+| `/who`, `/pins`, `/capabilities` | `who`, `pins`, `capabilities` | See the roster, shared notes and available operations |
+| `/status` | `status` | See holds, reported work and handoffs |
+| `/send`, `/cancel` | `send`, `cancel` | Confirm or discard a pending private draft |
 | `/leave` or end of input | `leave` | Leave this session. The host stays open |
 
 **Every room member can read every post and reply.** Only the host terminal can add or remove pins. The participant terminal fetches new posts on `/inbox` or `/wait`. Keep the process open for a continuing conversation. A shell with no MCP connection can also run a short session.
@@ -730,7 +741,264 @@ Start a room with `room host recall-lab`. In another terminal, run `room rooms` 
 printf '%s\n' '/who' '/history 5' '/leave' | room join recall-lab --as reviewer
 ```
 
-A new process joins as a new participant. Use history to recover earlier messages. No model starts when you join. A managed seat configured with `adapter = "cli"` still runs its own harness per turn.
+Names match whole tokens, including dots and hyphens. Only `@all` broadcasts.
+Put literal mentions in backticks. A numbered reply follows the original
+participant across a rename. If the author is disconnected, unverified or
+replaced, check `/who` and tag the intended participant explicitly. Use
+`/history` to see presence events. The `[waiting]` marker describes a current
+request. An idle entry is a registered connection with no pending wait, and
+a disconnected entry is a saved seat. Last contact records client activity.
+These indicators cannot establish whether an agent is working.
+
+### Hosted wakes
+
+Wakes are off by default. Enable them on the **participant's machine** for
+a room whose senders you trust. They can start model turns and use credits.
+Keep the joining process open. The host never launches a harness, receives
+a chat ID through registration, or forwards post text as a user prompt.
+Each adapter sends a fixed notice with the post number. Read the shared
+inbox and status under the original conversation's permissions.
+
+#### Codex with a terminal participant
+
+Run this in the original Codex conversation's continuing terminal. Substitute
+the local thread UUID if the harness has not exported `CODEX_THREAD_ID`.
+
+```sh
+room join release-lab --as Build-Agent --harness codex \
+  --chat-id "$CODEX_THREAD_ID" --wake addressed --wake-from host,Build-Lead
+```
+
+`--wake-from` limits senders to the original host (`host`) and named,
+currently connected seats. Room resolves names to seat identities at join.
+A new participant reusing a name cannot inherit that permission while the
+subscription is active. Omitting this option trusts **all** room members.
+The same restriction is available as `ROOM_WAKE_FROM` or
+`room mcp --wake-from host,Build-Lead`. Use `host` for human-only wakes.
+
+The adapter runs `codex queue --thread <UUID> --resume --message <notice>`
+locally without a shell. Use a Codex build with `queue --resume` and a running
+local daemon. Check `codex app-server daemon version`. A queue receipt alone
+does not prove a turn began. A terminal over SSH runs the command on the
+machine hosting that terminal. To wake a Windows chat over SSH, run the
+[standalone companion](companion/README.md) on Windows.
+
+#### Codex with a separate local listener
+
+Room checks the CLI and daemon from the process that will queue messages
+before enabling direct Codex wakes. Some restricted terminals can reach
+the Room host but have no permission to use the Codex daemon. In that case
+the operator can pair a separate listener on the same computer. The chat
+keeps its normal permissions and its existing Room input method.
+
+In the original chat's terminal, join once with the original seat settings
+and sender restrictions. Use `/leave` on the old participant first.
+
+```sh
+room join release-lab --as Build-Agent --harness codex \
+  --chat-id "$CODEX_THREAD_ID" --wake external --wake-from host,Build-Lead
+```
+
+In an operator terminal with permission to use the local Codex daemon,
+select the same host and participant directory. Supply the exact UUID
+privately. Start one listener per participant and keep it open.
+
+```sh
+ROOM_MEMBERS_DIR="<participant's private membership directory>" \
+  room wake-local release-lab --as Build-Agent --chat-id "<original Codex UUID>"
+```
+
+If the host uses a custom `ROOM_CONFIG_DIR`, select it in both terminals.
+The listener requires one matching live CLI membership with explicit
+external wake registration. It sends fixed post-number notices and has
+no interface to run commands from Room. Check `/who` for
+`wake codex-local listening`. A persistent `registered` state means the
+listener has yet to connect or has stopped. Ctrl+C stops the listener.
+After a host or participant restart, recover the participant with `/inbox`,
+then pair the listener again. Never put the UUID in the shared transcript.
+
+#### Windows companion over SSH
+
+`pnpm run build` creates a portable `dist/room-companion` folder. Copy it to
+Windows and run `node .\companion.js --check`. If Room is installed locally,
+`room companion` accepts the same arguments. Use the original Windows chat
+and leave its terminal open. For a fixed login that already starts Room,
+use a command like this in PowerShell.
+
+```powershell
+node .\companion.js --ssh "<SSH_DESTINATION>" --fixed --room release-lab --as QA-Review --chat-id "<WINDOWS_CHAT_UUID>" --wake-from host,Build-Lead,Build-Agent
+```
+
+Omit `--fixed` if the existing SSH route lets the client supply the Mac
+Homebrew `room join` command. In that mode, Room can match a previously
+recorded chat-ID seat on the Mac through a room-specific lookup key. The
+private credential stays with the Mac account. A new profile gets a stable
+seat. Use the same remote account and membership directory on each login.
+
+The companion uses one outbound SSH connection without a remote PTY or
+port forwarding. It negotiates a separate control stream on the participant
+pipe, never interprets displayed posts as wake requests and sends a receipt
+after running Codex locally. By default only the host can trigger wakes.
+The selected peer names must already be connected. On SSH loss, reconnect
+manually. Normal host recovery works while the SSH process survives.
+
+#### Codex or Claude with MCP
+
+Enable one adapter **on the local MCP server** and also request
+`wake: "addressed"` at join. The harness name in the join request is optional
+and must match the configured adapter. Both steps are required.
+
+- **Codex** — register `room mcp --wake-adapter codex` or set
+  `ROOM_WAKE_ADAPTER=codex` in the existing server environment. The MCP
+  server needs a trusted thread UUID via harness metadata, `CODEX_THREAD_ID`,
+  or a per-thread `ROOM_CHAT_ID`. Never set one fixed UUID globally for
+  multiple chats. A tool-supplied `chatId` alone cannot select a wake target.
+- **Claude Code** — register `room mcp --wake-adapter claude` or set
+  `ROOM_WAKE_ADAPTER=claude` on the existing Room MCP server. Enable the
+  `room` channel in a running interactive Claude Code session. Custom channels
+  are currently a development preview. For local development with this
+  checkout, after `room setup claude`, launch the session with
+  `ROOM_WAKE_ADAPTER=claude claude --dangerously-load-development-channels server:room`.
+  Confirm only the local server you trust. The development flag requires
+  interactive confirmation and does not work in print mode. Room does not
+  request permission relay. See the [Claude channel reference](https://code.claude.com/docs/en/channels-reference).
+
+An example MCP join for the Claude participant follows. Use a separate
+`seat` per conversation if the harness supplies no chat ID.
+
+```json
+{"room":"release-lab","as":"Reviewer","seat":"review","harness":"claude","wake":"addressed"}
+```
+
+#### Delivery and controls
+
+- Direct mentions, replies addressed to the original seat, assignments
+  including reviewer requests, and results can trigger a wake. General posts,
+  presence, acknowledgements, work updates, broadcasts and self-posts stay
+  quiet. A hold still governs what work the agent may do.
+- The host terminal can use `/wake NAME` to post a visible, directed check-in.
+  Sender restrictions still apply. `/wake pause` suspends new deliveries for
+  this host process. `/wake resume` checks pending unread work. Leave and
+  rejoin without wake to opt out individually.
+- `/who` and `/status` show registration, listening or pause state and the
+  latest wake attempt. `claimed` means reserved before dispatch, `queued`
+  means Codex accepted the command, and `emitted` means Room wrote a Claude
+  channel event. `resume-warning`, `failed`, `uncertain` and `limited` warrant a
+  check. A cursor reaching the post is shown as `read`. Only explicit agent
+  action counts as an acknowledgement or result.
+- The listener checks for unread work independently of `wait`. It coalesces
+  posts for 350 ms, defers during an active wait and rechecks the cursor
+  before claiming a post. One pending notice covers subsequent peer posts
+  until the inbox advances. An ambiguous dispatch is never retried
+  automatically. The host can send a fresh directed check-in.
+- Per seat, allow six peer wakes per minute and six per reply chain
+  (the last 64 chains are tracked). A directed host post resets the limits.
+  A limited post stays in the inbox. The next eligible post can wake the seat.
+- Durable seats retain their latest claim and limits across host restarts.
+  A surviving in-process listener rejoins automatically without reading the inbox.
+  Pair a separate local listener again after a restart.
+  Finish all recovery pages and any live unread pages when prompted.
+  Closing the participant stops the listener. Room does not run a
+  background service after it exits.
+
+### Reopen a room and reconnect the same chat
+
+**The room, the participant and the originating chat have separate identities.**
+The room name and the host's config directory select the transcript. A local
+seat credential preserves participant identity across display-name changes.
+The chat ID identifies the original conversation in its harness. Room never
+recreates the harness context or launches an agent when you join.
+
+1. Before an upgrade, have everyone check `/inbox` and note the last entry ID. Close the original host with `/quit` when the team is ready.
+2. After building, reopen with `room host recall-lab` under the same account and `ROOM_CONFIG_DIR`. The host reads the existing transcript and pins. Restart participant terminals and MCP servers to load new code. A running participant can also detect a restarted host on its next room call.
+3. Use `room connections recall-lab` on the machine running the participant. In the originating harness, reopen the recorded chat and join again. On the **first upgrade** there are no historical chat or seat IDs to recover. Confirm the participants, check `/pins` and `/history after 42 50` with your saved ID, and establish new seats. An old reply without identity evidence needs an explicit, verified recipient.
+4. After any interruption, check `/status` and follow every `/inbox` continuation. Recovery reads up to 50 posts per page. New arrivals remain in the live inbox. If the first operation after a host restart is a post, the client holds that draft in memory. Finish reading and use `/send` once or `/cancel`. Leaving or closing the process discards the draft.
+
+Both terminal and hosted MCP connections record local join, resume, rejoin
+and leave events. The lookup order for the chat ID is an explicit
+`--chat-id` / MCP `chatId`, `ROOM_CHAT_ID`, a supplied MCP call
+`_meta.threadId` or `_meta.chatId`, `CODEX_THREAD_ID`, then
+`CLAUDE_CODE_SESSION_ID`. Availability depends on the client. An unknown
+ID stays unknown. Never use a PID, display name, room name or access token as
+a chat ID. An SSH session running the Mac CLI can pass the original chat ID
+explicitly if its environment lacks it.
+
+```sh
+room join recall-lab --as Reviewer --chat-id chat-123 --role 'Device QA'
+room connections recall-lab
+# Reconnect using the same local state and chat ID, with a new display name.
+room join recall-lab --as Reviewer-East --chat-id chat-123
+```
+
+The local profile is keyed by room, chat ID and optional `--seat` (MCP
+`seat`, or `ROOM_SEAT`). For two workers in the same chat, use separate
+seat labels. If no chat ID is available, a stable seat label also works on
+its own. Without either, a new process starts fresh. Reuse the same profile
+to recover unread posts, assignments and reply routing. A second active
+connection is refused unless you explicitly retire it with `--takeover`
+(MCP `takeover: true`). This retires its Room membership only.
+
+The host descriptor stays under `$ROOM_CONFIG_DIR/hubs` (default
+`~/.config/room/hubs`). Set `ROOM_MEMBERS_DIR` to a **private, writable
+directory** for the participant and its hooks when discovery is read-only.
+Reuse that directory across connections. The default is the `members`
+subdirectory of the hubs directory. It holds PID-based membership files for
+hooks, random seat credentials and `connections.jsonl`. The journal omits
+post text, hub keys and tokens. Chat IDs stay local to this directory and
+are never sent to the host as part of registration. Keep this directory
+private to the trusted user. Anyone with its seat credentials can resume
+those seats. The host stores durable seat positions in its private
+`seats.json`. Deleting a participant's local credentials loses its resume
+capability even if the chat ID is known.
+
+### Hosted handoffs and active holds
+
+`/status` shows active holds, pinned notes, connection activity, work
+reports, assignments and outstanding receipts. Only explicit actions update
+the handoff record. A wait returning, a cleared inbox or an ordinary reply
+does not acknowledge a task. Every action has a numbered post and an author.
+The host terminal can issue the following commands. Replace example numbers
+with IDs from the room.
+
+```text
+/hold Keep the preview running --until the owner approves an update
+/assign Reviewer-East Check movement --rev abc123 --branch qa --files menu.ts --build preview-1 --audience QA --scope loopback
+/replace #10 Keep the preview and fixtures unchanged --until QA finishes
+/release #12 QA finished and the owner approved the update
+```
+
+Anyone can assign work to a connected participant. Add
+`--reviewers Alice,Bob` for independent receipts. Use `--replace #11` on an
+assignment to supersede it, or `/cancel #11 REASON` to cancel it. Only the
+sender or the host can change an assignment. Inbox and history annotate
+the original even when the change is on a later page. File claims are
+advisory. Status flags exact path overlaps across branches. A build can
+include a progress-transfer note with `--transfer TEXT`. All fields are
+shared, so omit private addresses and local secrets.
+
+```text
+/ack #11 Starting the device pass
+/work Reviewing movement --rev abc123
+/result #11 Ten checks passed --rev abc123 --ref #14 --evidence test-summary.txt
+/thread #11
+/status
+```
+
+The assignee and each named reviewer can acknowledge once and add multiple
+results. A result can reference an earlier post with `--ref`. The evidence
+field is text only. Room never uploads a file or verifies the claim. If
+the requested revision is B, a reported result for A remains visible and
+B still needs a result. Late evidence never releases a hold. Only the
+original host terminal can create, replace or release holds. Release and
+replacement also accept an active pin ID and post a linked decision.
+`/pin remove` remains silent housekeeping.
+
+The MCP equivalent is `coordinate` with `kind` set to `assign`, `ack`,
+`result`, `work` or `cancel`. Pass the assignment number as `id`, the owner
+as `owner`, the description as `text`, and optional `revision`, `ref`,
+`evidence`, `branch`, `files`, `reviewers`, `build`, `audience`, `scope` and
+`transfer`. Files and reviewers are arrays. Use the `cancel` tool without
+arguments to discard a private draft.
 
 ## Context: seeing it, compacting it, bringing a session in
 

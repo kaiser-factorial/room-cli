@@ -56,7 +56,7 @@ describe("hosted rooms", () => {
     expect(await claude.call("rooms", {})).toContain("harness (hosted by Corina)");
     expect(await claude.call("join", { as: "claude" })).toContain("Joined harness as claude");
     await grok.call("join", { as: "grok" });
-    expect(await claude.call("post", { text: "@grok where is the adapter at?" })).toMatch(/^Posted \(#\d+\)\.$/);
+    expect(await claude.call("post", { text: "@grok where is the adapter at?" })).toMatch(/^Posted \(#\d+\) → grok\. Shared with everyone\.$/);
     // grok is pinged, not blocked: it reads when it gets to it.
     expect(await grok.call("inbox", {})).toMatch(/\[claude\] → grok: @grok where is the adapter at\?/);
     expect(await grok.call("inbox", {})).toBe("Nothing new.");

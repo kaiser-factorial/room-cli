@@ -70,11 +70,13 @@ describe("room-protocol", () => {
       expect(line).toContain(`[Training] → Data ↳ #${id} (Data: "First question"): Next step`);
       expect((await call("inbox")).content[0].text).toBe("Nothing new.");
       const answer = hub.messages.find(m => m.text === "Next step")!;
-      await call("post", { text: "Thanks", re: answer.id });
+      expect((await call("post", { text: "Thanks", re: answer.id })).isError).toBe(true);
+      expect(hub.messages.some(m => m.text === "Thanks")).toBe(false);
+      await call("post", { text: "@owner Thanks", re: answer.id });
       await agent.leave();
       await hub.stop();
       const saved = new Hub("trial", "owner", env);
-      expect(saved.history().messages.find(m => m.text === "Thanks")?.reSnippet)
+      expect(saved.history().messages.find(m => m.text === "@owner Thanks")?.reSnippet)
         .toEqual({ from: "Training", text: "Next step" });
       expect(saved.messages.some(m => m.text === "ignored")).toBe(false);
     } finally {

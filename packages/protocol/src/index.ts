@@ -30,11 +30,18 @@ export function resolveReply<Id extends string | number>(re: Id, lookup: Lookup<
   return { from: parent.from, text: parent.text };
 }
 
-/** Who a message tags: `@name` anywhere outside code, among the names given. */
+/** Scan whole Room names once, including dots and hyphens. A final full stop
+ * is punctuation unless it is part of an existing name. */
+export function mentionsIn(text: string, names: readonly string[]): string[] {
+  const plain = text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
+  const known = new Set(names.map(n => n.toLowerCase()));
+  return [...plain.matchAll(/(?:^|[^\w@])@([\w.-]+)/g)].map(([, name]) =>
+    known.has(name.toLowerCase()) ? name : name.replace(/\.+$/, "")).filter(Boolean);
+}
+
 export function tagsIn(text: string, names: readonly string[]): string[] {
-  const plain = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
-  if (/(?:^|[^\w@])@all\b/i.test(plain)) return ["all"];
-  return names.filter((n) => new RegExp(`(?:^|[^\\w@])@${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(plain));
+  const tags = new Set(mentionsIn(text, names).map(n => n.toLowerCase()));
+  return tags.has("all") ? ["all"] : names.filter(n => tags.has(n.toLowerCase()));
 }
 
 export function addressedTo(m: HubMessage, name: string): boolean {
@@ -43,8 +50,8 @@ export function addressedTo(m: HubMessage, name: string): boolean {
 
 /** Parse `/re <N> <text>` → { re: N, text } or just { text } when no /re prefix. */
 export function parsePost(line: string): { text: string; re?: number } {
-  const m = /^\/re\s+(\d+)\s+([\s\S]+)$/.exec(line);
-  if (m) return { text: m[2].trim(), re: Number(m[1]) };
+  const m = /^\/re\s+#?(\d+)\s+([\s\S]+)$/.exec(line);
+  if (m && Number.isSafeInteger(+m[1]) && +m[1] > 0) return { text: m[2].trim(), re: +m[1] };
   return { text: line };
 }
 
@@ -77,4 +84,39 @@ export function readMessage(value: unknown): HubMessage | undefined {
       !Array.isArray(to) || !to.every(t => typeof t === "string") ||
       (re !== undefined && (!Number.isSafeInteger(re) || re < 1))) return undefined;
   return { id, from, text, at, to, ...(re === undefined ? {} : { re }) };
+}
+
+/** Hosted wake v1. The host knows the delivery mechanism, never its local
+ * destination. The participant gets a transcript reference, never a prompt. */
+export interface WakeRegistration {
+  version: 1;
+  adapter: string;
+  /** Optional connected aliases, resolved to stable identities at enrollment. */
+  from?: string[];
+}
+
+export interface WakeEvent {
+  version: 1;
+  id: number;
+  reason: "direct" | "assignment" | "result";
+}
+
+export const wakeOutcomes = ["queued", "emitted", "resume-warning", "failed", "uncertain"] as const;
+export type WakeOutcome = typeof wakeOutcomes[number];
+export interface WakeReceipt {
+  id: number;
+  outcome: WakeOutcome;
+}
+
+/** Only stable, host-resolved recipients qualify. Broadcast, quoted text,
+ * acknowledgements, presence and self-posts cannot trigger a turn. */
+export function wakeEvent(
+  message: HubMessage & { recipients?: string[]; authorId?: string; action?: { kind: string } },
+  recipient: string, allowed?: readonly string[],
+): WakeEvent | undefined {
+  const { id, authorId, action, recipients } = message;
+  if (!authorId || authorId === recipient || !recipients?.includes(recipient) ||
+      message.to.includes("all") || (allowed && !allowed.includes(authorId))) return;
+  if (action && action.kind !== "assign" && action.kind !== "result") return;
+  return { version: 1, id, reason: !action ? "direct" : action.kind === "assign" ? "assignment" : "result" };
 }

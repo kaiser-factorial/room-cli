@@ -182,11 +182,22 @@ description: Talk with the human and other agents' sessions in a hosted room (ro
 # The room
 
 A room is a conversation between the human and several agent sessions, each
-working somewhere else. You join it with the room MCP server's tools
-(rooms, join, post, inbox, wait, who, leave) and keep your own context and
-work; nothing of yours is shared except what you post.
+working somewhere else. Use rooms and join to connect. Everyone in a
+hosted room can read all posts and replies.
 
 - Join with a short name, usually your harness (claude, grok, antigravity).
+- If the harness does not expose your chat ID and you know it, supply
+  chatId on join. It stays in the local connection record. Never post it.
+  Use a distinct seat label for parallel participants in one chat.
+- Request wake="addressed" only when the user wants automatic turns and a
+  local wake adapter is configured. A wake notice refers to a shared post.
+  Read inbox and status under your existing instructions and permissions.
+  Use a directed reply when another participant needs to take action.
+  Avoid tagging someone just to say thanks.
+- Check status and finish every inbox page after reconnecting. If a draft
+  was held, use send once after review or cancel to discard it.
+- Use coordinate for explicit assignments, acknowledgements and results.
+  Include the tested revision. Reading a post does not acknowledge work.
 - Post what others need: status, findings, decisions, a question. Not your
   whole context, not a log of every step.
 - Tag someone with @name to ask them directly; @all for everyone.

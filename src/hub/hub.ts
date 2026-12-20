@@ -9,15 +9,19 @@
  * transcript beside it, so a host restarted under the same name picks up
  * where it left off.
  */
-import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { acquireProcessClaim, activeProcessClaim, processOwnerStatus, processStamp, type ProcessClaimRelease } from "../process-lock.js";
 import { configDir } from "../settings.js";
+import { claimWake, finishWake, pendingWake, subscribe, type Subscription, type WakeLog } from "./wake.js";
+import type { WakeEvent } from "@kaiser-factorial/room-protocol";
 
-import { addressedTo, createMessage, readMessage, replyId, resolveReply, type HubMessage } from "@kaiser-factorial/room-protocol";
-export { addressedTo, tagsIn, type HubMessage } from "@kaiser-factorial/room-protocol";
+import { HOST, prepareAction, replacement, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "./coordination.js";
+import { addressedTo, createMessage, mentionsIn, tagsIn, readMessage, replyId, resolveReply } from "@kaiser-factorial/room-protocol";
+export type { HubMessage };
+export { addressedTo, tagsIn } from "@kaiser-factorial/room-protocol";
 
 /** A note pinned by the human, backed by an entry in the shared transcript. */
 export interface HubPin {
@@ -56,7 +60,29 @@ export interface HubInfo {
   topic?: string;
 }
 
-interface Member {
+export interface JoinReply {
+  wakeVersion?: 1;
+  token: string; name: string; history: HubMessage[]; pins: HubPin[]; topic?: string;
+  cursor?: number; lastId?: number; resumed?: boolean; holds?: HubMessage[]; lease?: string;
+}
+
+export interface Batch {
+  messages: HubMessage[];
+  presence?: number;
+  cursor?: number;
+  more?: boolean;
+  reason?: "post" | "timeout" | "disconnected";
+}
+
+interface Member extends Person {
+  subscription?: Subscription;
+  wakeLog?: WakeLog;
+  durable?: boolean;
+  role?: string;
+  /** Reject a retired process even if it notices another host restart first. */
+  lease: string;
+  contact: string;
+  lastPost?: number;
   name: string;
   harness?: string;
   /** Last message id this member has read. */
@@ -184,8 +210,9 @@ export function readHostedTranscript(name: string, env: NodeJS.ProcessEnv = proc
   for (const line of readFileSync(log, "utf8").split("\n")) {
     if (!line.trim()) continue;
     try {
-      const m = readMessage(JSON.parse(line));
-      if (m) out.push(m);
+      const raw = JSON.parse(line);
+      const m = readMessage(raw);
+      if (m) out.push(storedMessage(m, raw));
     } catch { /* a torn last line */ }
   }
   return out;
@@ -212,8 +239,11 @@ export class Hub {
   readonly messages: HubMessage[] = [];
   readonly pins: HubPin[] = [];
   private readonly members = new Map<string, Member>();
+  private readonly seats = new Map<string, Member>();
   private readonly waiters = new Set<() => void>();
   private readonly activeWaiters = new Set<string>();
+  private readonly watching = new Set<string>();
+  private wakesPaused = false;
   private readonly listeners = new Set<(m: HubMessage) => void>();
   private server?: Server;
   private readonly dir: string;
@@ -242,42 +272,157 @@ export class Hub {
     return () => this.listeners.delete(f);
   }
 
-  who(): Array<{ name: string; harness?: string; unread: number; waiting: boolean }> {
-    return [...this.members.entries()].map(([token, m]) => ({ name: m.name, harness: m.harness, unread: this.after(m).filter((x) => x.from !== "room").length, waiting: this.activeWaiters.has(token) }));
+  private people(): Person[] {
+    return [{ id: HOST, name: this.human }, ...[...this.members.values()].map(({ id, name }) => ({ id, name }))];
   }
 
-  /** A new member, named as asked (a taken name gets a suffix). Joining sees only what is posted from now on, unless `history`. */
-  join(as: string, o: { harness?: string; history?: number } = {}): { token: string; name: string; history: HubMessage[]; pins: HubPin[]; topic?: string } {
+  private saveSeats(): void {
+    this.assertOwned();
+    const path = join(this.dir, "seats.json");
+    const temp = path + "." + randomBytes(8).toString("hex");
+    writeFileSync(temp, JSON.stringify([...this.seats.values()]), { mode: 0o600, flag: "wx" });
+    try { renameSync(temp, path); }
+    finally { rmSync(temp, { force: true }); }
+  }
+
+  private counts(m: Member): Peek {
+    const unread = this.after(m).filter(x => x.from !== "room");
+    const last = unread.at(-1);
+    return {
+      unread: unread.length,
+      addressed: unread.filter(x => x.to.includes("all") || (x.recipients ? x.recipients.includes(m.id) : addressedTo(x, m.name))).length,
+      from: [...new Set(unread.map(x => x.from))],
+      lastId: last?.id ?? m.cursor,
+      preview: last ? `${last.from}: ${short(last.text, 140)}` : undefined,
+    };
+  }
+
+  who(includeOffline = false): RosterEntry[] {
+    const roster = (m: Member, token?: string): RosterEntry => {
+      const { unread, addressed } = this.counts(m);
+      const ack = this.messages.findLast(x => x.authorId === m.id && x.action?.kind === "ack");
+      const lastAck = ack && { id: ack.id, revision: this.messages.find(x => x.id === ack.re)?.action?.revision };
+      return { name: m.name, harness: m.harness, unread, addressed, waiting: !!token && this.activeWaiters.has(token),
+        disconnected: !token, contact: m.contact, lastPost: m.lastPost, role: m.role, lastAck,
+        wake: token && m.subscription ? {
+          adapter: m.subscription.adapter,
+          state: this.wakesPaused ? "paused" : this.watching.has(token) ? "listening" : "registered",
+          last: m.wakeLog && { id: m.wakeLog.id, outcome: m.wakeLog.outcome, read: m.cursor >= m.wakeLog.id },
+        } : undefined };
+    };
+    const out = [...this.members].map(([token, m]) => roster(m, token));
+    if (includeOffline) for (const m of this.seats.values()) {
+      if (m.durable && ![...this.members.values()].includes(m)) out.push(roster(m));
+    }
+    return out;
+  }
+
+  join(as: string, o: { harness?: string; role?: string; history?: number; credential?: string; takeover?: boolean; durable?: boolean; after?: number; lease?: string; wake?: unknown } = {}): JoinReply {
+    this.assertOwned();
     const requested = o.history ?? 10;
     if (!Number.isSafeInteger(requested) || requested < 0) throw new Error("join history must be a nonnegative integer");
+    if (o.credential !== undefined && !/^[0-9a-f]{64}$/.test(o.credential)) throw new Error("Invalid seat credential");
+    if (o.role !== undefined && (!o.role.trim() || o.role.length > 80 || /[\n\r]/.test(o.role))) throw new Error("Provide a short, single-line role");
+    const id = createHash("sha256").update(o.credential ?? randomBytes(32)).digest("hex");
+    const saved = this.seats.get(id);
+    if (o.lease && saved && saved.lease !== o.lease) throw new Error("This connection was retired. Use the newer session.");
+    const active = [...this.members].find(([, m]) => m.id === id);
+    if (active && !o.takeover) throw new Error("Seat already connected. Use --takeover (MCP takeover=true) to retire the old connection, or choose another seat.");
     const history = Math.min(requested, 50);
     const base = as.trim().replace(/[^\w.-]/g, "") || "guest";
-    const taken = new Set([...this.members.values()].map((m) => m.name.toLowerCase()).concat(this.human.toLowerCase()));
+    const taken = new Set(this.people().filter(p => p.id !== id).map(p => p.name.toLowerCase()).concat("room", "all"));
     let name = base;
     for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${base}${i}`;
     const token = randomBytes(12).toString("hex");
-    this.system(`${name} joined${o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
-    this.members.set(token, { name, harness: o.harness, cursor: this.lastId, joined: new Date().toISOString() });
-    return { token, name, history: history ? this.annotated(this.messages.slice(-history)) : [], pins: [...this.pins], topic: this.topic };
+    const resumed = !!saved || o.after !== undefined;
+    const cursor = o.after ?? saved?.cursor ?? this.lastId;
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > this.lastId) throw new Error("The saved read position is outside this transcript. Check the room and history.");
+    const recent = resumed ? [] : this.recent(history);
+    const now = new Date().toISOString();
+    const lease = o.lease ?? randomBytes(16).toString("hex");
+    const lastPost = this.messages.findLast(x => x.authorId === id)?.id;
+    const subscription = subscribe(o.wake, this.people(), this.lastId, o.lease ? saved?.subscription : undefined);
+    const m: Member = { id, name, role: o.role ?? saved?.role, harness: o.harness, cursor, joined: now, contact: now, lastPost, durable: o.durable, lease,
+      subscription, wakeLog: saved?.wakeLog };
+    if (o.credential && m.durable) {
+      this.seats.set(id, m);
+      try { this.saveSeats(); }
+      catch (error) {
+        if (saved) this.seats.set(id, saved);
+        else this.seats.delete(id);
+        throw error;
+      }
+    }
+    if (active) this.members.delete(active[0]);
+    this.system(`${name} ${resumed ? "resumed" : "joined"}${o.harness && o.harness !== name && o.harness !== base ? ` (${o.harness})` : ""}.`);
+    if (!resumed) m.cursor = this.lastId;
+    this.members.set(token, m);
+    return { token, name, history: recent, pins: [...this.pins], topic: this.topic, cursor: m.cursor, lastId: this.lastId, resumed, holds: this.activeHolds(), lease, wakeVersion: 1 };
+  }
+
+  activeHolds(): HubMessage[] {
+    return this.messages.filter(x => ["hold", "replace"].includes(x.action?.kind ?? "") && !replacement(this.messages, x.id));
+  }
+
+  recent(count: number): HubMessage[] {
+    const shown = new Set([...this.activeHolds(), ...this.pins].map(m => m.id));
+    return count ? this.annotated(this.messages.filter(m => m.from !== "room" && !shown.has(m.id)).slice(-count)) : [];
   }
 
   leave(token: string): void {
     const m = this.member(token);
     this.members.delete(token);
+    if (this.seats.has(m.id)) this.saveSeats();
     this.system(`${m.name} left.`);
   }
 
-  post(from: string, text: string, re?: number): HubMessage {
+  private publish(msg: HubMessage): HubMessage {
     this.assertOwned();
-    const names = [...this.members.values()].map((m) => m.name).concat(this.human);
-    const msg = createMessage({ id: this.lastId + 1, from, text, at: new Date().toISOString(), re },
-      names, (id) => this.messages.find(m => m.id === id));
-    this.messages.push(msg);
     this.ensurePrivateDir();
     appendFileSync(join(this.dir, "transcript.jsonl"), JSON.stringify(msg) + "\n", { mode: 0o600 });
+    this.messages.push(msg);
     for (const f of this.listeners) f(msg);
     for (const w of [...this.waiters]) w();
     return msg;
+  }
+
+  post(from: string, text: string, re?: number): HubMessage {
+    const people = this.people();
+    const names = people.map(p => p.name);
+    const actor = people.find(p => p.name === from);
+    const parent = this.messages.find(m => m.id === re);
+    const msg: HubMessage = createMessage({ id: this.lastId + 1, from, text, at: new Date().toISOString(), re },
+      names, () => parent);
+    msg.authorId = actor?.id;
+    if (from !== "room" && re !== undefined && parent && parent.from !== "room") {
+      const explicit = tagsIn(text, names.filter(n => n !== from));
+      const unknown = mentionsIn(text, names).filter(t => t.toLowerCase() !== "all" && !names.some(n => n.toLowerCase() === t.toLowerCase()));
+      if (unknown.length) throw new Error(`Not sent. Unresolved: @${unknown.join(", @")}. Would address ${msg.to.join(", ") || "nobody"}. Check /who and edit the reply.`);
+      if (!explicit.length) {
+        const original = people.find(p => p.id === parent.authorId);
+        if (!original) {
+          const reused = people.some(p => p.name.toLowerCase() === parent.from.toLowerCase());
+          throw new Error(`Not sent. #${re} author ${parent.from} ${!parent.authorId ? "has no recorded identity" : reused ? "has been replaced by a different seat" : "is disconnected"}. Check /who and explicitly tag the intended recipient.`);
+        }
+        msg.to = original.id === actor?.id ? [] : [original.name];
+      }
+    }
+    msg.recipients = people.filter(p => msg.to.includes(p.name)).map(p => p.id);
+    return this.publish(msg);
+  }
+
+  coordinate(args: Record<string, unknown>, token?: string): HubMessage {
+    const actor = token === undefined ? { id: HOST, name: this.human } : this.member(token);
+    const { text, action, re, to } = prepareAction(args, actor, this.people(), this.messages, this.pins);
+    const msg = createMessage({ id: this.lastId + 1, from: actor.name, text, at: new Date().toISOString(), re }, [], id => this.messages.find(m => m.id === id));
+    const sent = this.publish({ ...msg, action, authorId: actor.id, to: to.map(p => p.name), recipients: to.map(p => p.id) });
+    if (token !== undefined) this.member(token).lastPost = sent.id;
+    if (re && (action.kind === "release" || action.kind === "replace")) this.unpin(re);
+    return sent;
+  }
+
+  status(): string {
+    return statusText(this.name, this.messages, this.people(), this.who(true), this.pins);
   }
 
   /** Human-owned context notes. Removing a pin does not erase its transcript entry. */
@@ -301,19 +446,29 @@ export class Hub {
     return true;
   }
 
-  history(o: { before?: number; after?: number; limit?: number } = {}): HubHistoryPage {
+  history(o: { before?: number; after?: number; limit?: number; thread?: number; reader?: Member; through?: number } = {}): HubHistoryPage {
     if (o.before !== undefined && o.after !== undefined) throw new Error("use before or after, not both");
     for (const n of [o.before, o.after]) if (n !== undefined && (!Number.isSafeInteger(n) || n < 0)) throw new Error("history cursor must be a nonnegative integer");
     if (o.limit !== undefined && (!Number.isSafeInteger(o.limit) || o.limit < 1)) throw new Error("history limit must be a positive integer");
     const limit = Math.min(o.limit ?? 20, 50);
     const after = o.after;
     const before = o.before;
-    const picked = after !== undefined
-      ? this.messages.filter((m) => m.id > after)
+    let source = this.messages;
+    if (o.thread !== undefined) {
+      const ids = new Set([replyId(o.thread)]);
+      source = source.filter(m => {
+        if (!ids.has(m.id) && !(m.re && ids.has(m.re))) return false;
+        ids.add(m.id);
+        return true;
+      });
+    }
+    const picked = o.reader ? this.after(o.reader).filter(m => m.from !== "room" && m.id <= (o.through ?? this.lastId))
+      : after !== undefined
+      ? source.filter((m) => m.id > after)
       : before !== undefined
-        ? this.messages.filter((m) => m.id < before)
-        : this.messages;
-    const messages = after !== undefined ? picked.slice(0, limit) : picked.slice(-limit);
+        ? source.filter((m) => m.id < before)
+        : source;
+    const messages = o.reader || after !== undefined ? picked.slice(0, limit) : picked.slice(-limit);
     return { messages: this.annotated(messages), hasMore: picked.length > messages.length, lastId: this.lastId };
   }
 
@@ -341,73 +496,128 @@ export class Hub {
   postAs(token: string, text: string, re?: number): HubMessage {
     const m = this.member(token);
     if (!text.trim()) throw new Error("nothing to post");
-    return this.post(m.name, text, re);
+    const sent = this.post(m.name, text, re);
+    m.lastPost = sent.id;
+    return sent;
   }
 
-  /** Unread messages for a member, and they count as read. */
+  /** Count posts, not presence events, toward the page size. Freeze the upper
+   * bound at join during recovery, leaving live traffic in the normal inbox. */
+  batch(token: string, through = this.lastId, preview = false, max = 50): Batch {
+    const m = this.member(token);
+    if (!Number.isSafeInteger(through) || through < m.cursor || through > this.lastId) throw new Error("Invalid inbox bound");
+    const page = this.history({ reader: m, through, limit: max });
+    const cursor = page.hasMore ? page.messages.at(-1)!.id : through;
+    const presence = this.after(m).filter(x => x.id <= cursor && x.from === "room").length;
+    if (!preview && cursor > m.cursor) {
+      const previous = m.cursor;
+      m.cursor = cursor;
+      try { if (this.seats.has(m.id)) this.saveSeats(); }
+      catch (err) { m.cursor = previous; throw err; }
+      for (const w of [...this.waiters]) w();
+    }
+    return { messages: page.messages, cursor, presence, more: page.hasMore };
+  }
+
   read(token: string, max = 50): HubMessage[] {
-    const m = this.member(token);
-    const unread = this.after(m);
-    const out = unread.slice(0, max);
-    if (out.length) m.cursor = out.at(-1)!.id;
-    return this.annotated(out);
+    return this.batch(token, undefined, false, max).messages;
   }
 
-  /** What is waiting for a member, without reading it. */
-  peek(token: string): Peek {
-    const m = this.member(token);
-    // "x joined" is not worth a ping.
-    const unread = this.after(m).filter((x) => x.from !== "room");
-    const last = unread.at(-1);
-    return {
-      unread: unread.length,
-      addressed: unread.filter((x) => addressedTo(x, m.name)).length,
-      from: [...new Set(unread.map((x) => x.from))],
-      lastId: last?.id ?? m.cursor,
-      preview: last ? `${last.from}: ${short(last.text, 140)}` : undefined,
-    };
-  }
+  peek(token: string): Peek { return this.counts(this.member(token, false)); }
 
-  /** Until something arrives for a member (from someone else), or the time is up. */
   async wait(token: string, timeoutMs: number): Promise<HubMessage[]> {
+    return (await this.waitBatch(token, timeoutMs)).messages;
+  }
+
+  /** Shared wait lifecycle. Only a foreground wait may advance the cursor. */
+  private async untilReady(token: string, ready: () => boolean, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (ready() || signal?.aborted) return;
+    await new Promise<void>(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const check = () => { if (!this.members.has(token) || ready()) done(); };
+      const timer = setTimeout(done, timeoutMs);
+      this.waiters.add(check);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  private async waitBatch(token: string, timeoutMs: number, addressed = false, re?: number, signal?: AbortSignal): Promise<Batch> {
     const m = this.member(token);
+    if (this.activeWaiters.has(token)) throw new Error("A wait is already active for this connection");
+    const ready = () => this.after(m).some(x => x.from !== "room" && (re === undefined || x.re === re)
+      && (!addressed || x.to.includes("all") || (x.recipients ? x.recipients.includes(m.id) : addressedTo(x, m.name))));
     this.activeWaiters.add(token);
     try {
-      if (!this.after(m).some((x) => x.from !== "room")) {
-        await new Promise<void>((resolve) => {
-          const done = () => {
-            clearTimeout(timer);
-            this.waiters.delete(check);
-            resolve();
-          };
-          const check = () => {
-            if (!this.members.has(token) || this.after(m).some((x) => x.from !== "room")) done();
-          };
-          const timer = setTimeout(done, timeoutMs);
-          this.waiters.add(check);
-        });
-      }
-      return this.members.has(token) ? this.read(token) : [];
+      await this.untilReady(token, ready, timeoutMs, signal);
+      if (signal?.aborted || !this.members.has(token)) return { messages: [], reason: "disconnected" };
+      const reason = ready() ? "post" : "timeout";
+      return { ...this.batch(token), reason };
     } finally {
       this.activeWaiters.delete(token);
+      for (const w of [...this.waiters]) w();
     }
   }
 
+  /** Human terminal control only. A pause leaves every inbox intact. */
+  pauseWakes(paused: boolean): void {
+    this.wakesPaused = paused;
+    for (const w of [...this.waiters]) w();
+  }
+
+  private saveWake(m: Member, next: WakeLog): void {
+    const old = m.wakeLog;
+    m.wakeLog = next;
+    try { if (this.seats.has(m.id)) this.saveSeats(); }
+    catch (err) { m.wakeLog = old; throw err; }
+  }
+
+  /** Long poll for a reference. A separate claim rechecks eligibility after
+   * coalescing and before delivery. Neither operation touches contact or cursor. */
+  private async nextWake(token: string, signal: AbortSignal): Promise<{ event?: WakeEvent }> {
+    const m = this.member(token, false);
+    if (!m.subscription) throw new Error("Wake is disabled for this participant");
+    if (this.watching.has(token)) throw new Error("Already watching for wakes");
+    const pending = () => this.wakesPaused || this.activeWaiters.has(token) ? undefined : pendingWake(m, this.messages);
+    this.watching.add(token);
+    try {
+      await this.untilReady(token, () => !!pending(), 25_000, signal);
+      return signal.aborted || !this.members.has(token) ? {} : { event: pending() };
+    } finally { this.watching.delete(token); }
+  }
+
+  private reserveWake(token: string): { event?: WakeEvent } {
+    const m = this.member(token, false);
+    if (this.wakesPaused || this.activeWaiters.has(token)) return {};
+    const event = pendingWake(m, this.messages);
+    if (!event) return {};
+    const log = claimWake(m, this.messages, event);
+    this.saveWake(m, log);
+    return log.outcome === "claimed" ? { event } : {};
+  }
+
   private after(m: Member): HubMessage[] {
-    return this.messages.filter((x) => x.id > m.cursor && x.from !== m.name);
+    return this.messages.filter(x => x.id > m.cursor && (x.authorId ? x.authorId !== m.id : x.from !== m.name));
   }
 
   private annotated(messages: HubMessage[]): HubMessage[] {
     return messages.map((m) => {
+      const changed = m.action?.kind === "assign" ? replacement(this.messages, m.id) : undefined;
+      if (changed) m = { ...m, supersededBy: `#${changed.id} ${changed.text}` };
       if (m.re === undefined) return m;
       const reSnippet = resolveReply(m.re, id => this.messages.find(p => p.id === id));
       return reSnippet ? { ...m, reSnippet } : m;
     });
   }
 
-  private member(token: string): Member {
+  private member(token: string, touch = true): Member {
     const m = this.members.get(token);
     if (!m) throw new Error("not in this room (it may have restarted): join again");
+    if (touch) m.contact = new Date().toISOString();
     return m;
   }
 
@@ -486,6 +696,11 @@ export class Hub {
       // is authoritative only once this process owns the room.
       this.messages.splice(0, this.messages.length, ...readHostedTranscript(this.name, this.env));
       this.pins.splice(0, this.pins.length, ...readHostedPins(this.name, this.env));
+      this.seats.clear();
+      const saved = join(this.dir, "seats.json");
+      if (existsSync(saved)) for (const seat of JSON.parse(readFileSync(saved, "utf8")) as Member[]) {
+        this.seats.set(seat.id, seat);
+      }
       writeFileSync(metaFile(this.name, this.env), JSON.stringify({ human: this.human }), { mode: 0o600 });
       const key = randomBytes(16).toString("hex");
       this.server = createServer((req, res) => void this.handle(req, res, key).catch(() => res.headersSent ? res.end() : send(res, 500, { error: "internal error" })));
@@ -508,6 +723,7 @@ export class Hub {
   }
 
   async stop(): Promise<void> {
+    this.members.clear();
     for (const w of [...this.waiters]) w();
     const current = readHubFile(this.name, this.env);
     if (this.info && current?.key === this.info.key) rmSync(hubFile(this.name, this.env), { force: true });
@@ -534,23 +750,64 @@ export class Hub {
     if (body.key !== key) return send(res, 403, { error: "wrong key" });
     const token = String(body.token ?? "");
     try {
+      if (typeof body.op === "string" && body.op.startsWith("wake/") && !this.members.has(token))
+        return send(res, 409, { error: "Wake connection retired. You are not in this room.", retired: true });
+      if (token && ["who", "pins", "history", "status"].includes(String(body.op))) this.member(token);
+      if (body.confirmDraft === true && (body.op === "post" || body.op === "coordinate") && this.peek(token).unread)
+        throw new Error("New posts arrived before confirmation. Read /inbox first. Nothing sent.");
       switch (body.op) {
         case "join":
-          return send(res, 200, this.join(String(body.as ?? ""), { harness: body.harness ? String(body.harness) : undefined, history: Number(body.history ?? 10) }));
+          return send(res, 200, this.join(String(body.as ?? ""), { harness: body.harness ? String(body.harness) : undefined, history: Number(body.history ?? 10),
+            credential: body.credential === undefined ? undefined : String(body.credential), durable: body.durable === true,
+            takeover: body.takeover === true, after: body.after === undefined ? undefined : Number(body.after),
+            lease: typeof body.lease === "string" ? body.lease : undefined,
+            role: typeof body.role === "string" ? body.role : undefined, wake: body.wake }));
+        case "wake/subscribe": {
+          // A fixed SSH login has already joined when its companion starts.
+          // Bind the existing token without creating or replacing a seat.
+          const m = this.member(token, false);
+          if (m.subscription) throw new Error("A wake adapter is already registered");
+          const sub = subscribe(body.wake, this.people(), m.cursor);
+          if (!sub) throw new Error("Missing wake registration");
+          m.subscription = sub;
+          try { if (this.seats.has(m.id)) this.saveSeats(); }
+          catch (err) { m.subscription = undefined; throw err; }
+          return send(res, 200, { wakeVersion: 1 });
+        }
+        case "wake/next": {
+          const abort = new AbortController();
+          res.once("close", () => abort.abort());
+          return send(res, 200, await this.nextWake(token, abort.signal));
+        }
+        case "wake/claim":
+          return send(res, 200, this.reserveWake(token));
+        case "wake/receipt": {
+          const m = this.member(token, false);
+          this.saveWake(m, finishWake(m, { id: replyId(body.id), outcome: body.outcome }));
+          return send(res, 200, {});
+        }
         case "post": {
           const re = body.re === undefined ? undefined : replyId(body.re);
           return send(res, 200, this.postAs(token, String(body.text ?? ""), re));
         }
         case "read":
-          return send(res, 200, { messages: this.read(token) });
+          return send(res, 200, this.batch(token, body.through === undefined ? undefined : Number(body.through), body.preview === true));
+        case "coordinate":
+          return send(res, 200, this.coordinate(body, token));
+        case "status":
+          return send(res, 200, { text: this.status() });
         case "peek":
           return send(res, 200, this.peek(token));
-        case "wait":
-          return send(res, 200, { messages: await this.wait(token, Math.min(Math.max(Number(body.timeoutMs) || 0, 0), 600_000)) });
+        case "wait": {
+          const abort = new AbortController();
+          res.once("close", () => abort.abort());
+          return send(res, 200, await this.waitBatch(token, Math.min(Math.max(Number(body.timeoutMs) || 0, 0), 600_000),
+            body.addressed === true, body.re === undefined ? undefined : replyId(body.re), abort.signal));
+        }
         case "who":
-          return send(res, 200, { human: this.human, members: this.who() });
+          return send(res, 200, { human: this.human, members: this.who(body.offline === true) });
         case "history":
-          return send(res, 200, this.history({ before: body.before === undefined ? undefined : Number(body.before), after: body.after === undefined ? undefined : Number(body.after), limit: body.limit === undefined ? undefined : Number(body.limit) }));
+          return send(res, 200, this.history({ thread: body.thread === undefined ? undefined : replyId(body.thread), before: body.before === undefined ? undefined : Number(body.before), after: body.after === undefined ? undefined : Number(body.after), limit: body.limit === undefined ? undefined : Number(body.limit) }));
         case "pins":
           return send(res, 200, { pins: this.pins });
         case "leave":

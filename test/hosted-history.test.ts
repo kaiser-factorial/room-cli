@@ -25,7 +25,9 @@ async function terminal(mode: "host" | "host-tty" | "attach", name: string, huma
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (s: string) => { stdout += s; });
   child.stderr.setEncoding("utf8").on("data", (s: string) => { stderr += s; });
-  child.stdin.end("/quit\n");
+  // Keep the input handle open as a terminal controller would.
+  if (mode === "host-tty") child.stdin.write("/quit\n");
+  else child.stdin.end("/quit\n");
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { child.kill(); reject(new Error(`hosted terminal timed out: ${stderr}`)); }, 10_000);
     child.once("error", (err) => { clearTimeout(timer); reject(err); });
@@ -418,8 +420,8 @@ describe("saved hosted history", () => {
     const hub = new Hub("host-re", "Corina", e);
     await hub.start();
     try {
-      hub.post("codex", "Should we checkpoint now?");
-      const question = hub.messages[0];
+      const codex = hub.join("codex");
+      const question = hub.postAs(codex.token, "Should we checkpoint now?");
       const { text, re } = parsePost(`/re ${question.id} Yes, checkpoint here.`);
       hub.post("Corina", text, re);
       const reply = hub.messages.at(-1)!;

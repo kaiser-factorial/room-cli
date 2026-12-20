@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "build:protocol": "tsc -p packages/protocol",
-    "build": "pnpm run build:protocol && tsc -p tsconfig.build.json && node scripts/stamp.mjs",
+    "build": "pnpm run build:protocol && tsc -p tsconfig.build.json && node scripts/stamp.mjs && node scripts/build-companion.mjs",
     "prepack": "pnpm run build",
     "dev": "pnpm run build:protocol && tsx bin/room.ts",
     "test": "pnpm run build:protocol && vitest run",

@@ -7,6 +7,7 @@
 import { Box, Static, Text, useInput } from "ink";
 import { useEffect, useState } from "react";
 import { THOUGHT_BRIEF, type Block, type Part, type ThoughtMode, type TuiStore } from "./store.js";
+import { nameColour, TerminalNames } from "../names.js";
 import { renderMarkdown } from "../markdown.js";
 import { InputText, RoomInput } from "./input.js";
 import { SkillPicker } from "./skill-picker.js";
@@ -36,9 +37,9 @@ export interface AppProps {
   liveLines?: number;
 }
 
-const colourOf = (chip?: SeatChip) => (chip?.colour !== undefined ? `ansi256(${chip.colour})` : "cyan");
+const colourOf = (chip?: SeatChip) => (chip ? `ansi256(${chip.colour ?? nameColour(chip.name)})` : "cyan");
 
-function PartView({ part, thoughts = "brief" }: { part: Part; thoughts?: ThoughtMode }) {
+function PartView({ part, thoughts = "brief", names }: { part: Part; thoughts?: ThoughtMode; names?: TerminalNames }) {
   if (part.type === "tool") return <Text dimColor>{part.line}</Text>;
   if (part.type === "thought") {
     if (thoughts === "off") return null;
@@ -46,7 +47,7 @@ function PartView({ part, thoughts = "brief" }: { part: Part; thoughts?: Thought
     const text = thoughts === "full" ? part.text.trimEnd() : flat.length > THOUGHT_BRIEF ? `${flat.slice(0, THOUGHT_BRIEF - 1)}…` : flat;
     return <Text dimColor italic>{`thinking: ${text}`}</Text>;
   }
-  return <Text dimColor={part.dim}>{renderMarkdown(part.text.replace(/\n+$/, ""))}</Text>;
+  return <Text dimColor={part.dim}>{renderMarkdown(part.text.replace(/\n+$/, ""), { enabled: !process.env.NO_COLOR, prose: text => names?.highlight(text) ?? text })}</Text>;
 }
 
 /** Only the last `max` lines of a growing block, so a long reply does not push the input off screen. */
@@ -68,6 +69,9 @@ function tail(parts: Part[], max: number): { parts: Part[]; hidden: number } {
 }
 
 export function BlockView({ block, chip, human, live, maxLines, thoughts = "brief", chips = [] }: { block: Block; chip?: SeatChip; human: string; live?: boolean; maxLines?: number; thoughts?: ThoughtMode; chips?: SeatChip[] }) {
+  const names = new TerminalNames(!process.env.NO_COLOR);
+  names.add(human);
+  for (const c of chips) names.add(c.name, c.colour);
   if (block.kind === "status") return <Text dimColor>{`  [room] ${(block.parts[0] as { text: string }).text}`}</Text>;
   if (block.kind === "pass") return <Text dimColor italic>{`  ${(block.parts[0] as { text: string }).text}`}</Text>;
   if (block.kind === "info") {
@@ -82,7 +86,7 @@ export function BlockView({ block, chip, human, live, maxLines, thoughts = "brie
   if (block.kind === "human") {
     return (
       <Box marginTop={1}>
-        <Text bold>{`${human}> `}</Text>
+        <Text bold color={`ansi256(${nameColour(human)})`}>{`${human}> `}</Text>
         {block.re !== undefined && <Text dimColor>{`↳ #${block.re} `}</Text>}
         <InputText value={(block.parts[0] as { text: string }).text} members={chips} />
       </Box>
@@ -117,7 +121,7 @@ export function BlockView({ block, chip, human, live, maxLines, thoughts = "brie
       </Text>
       {shown.hidden > 0 ? <Text dimColor>{`  ⋮ ${shown.hidden} more lines above`}</Text> : null}
       {shown.parts.map((p, i) => (
-        <PartView key={i} part={p} thoughts={thoughts} />
+        <PartView key={i} part={p} thoughts={thoughts} names={names} />
       ))}
     </Box>
   );
@@ -132,7 +136,7 @@ function StatusBar({ chips, doing, flags, room }: { chips: SeatChip[]; doing: Ma
         const busy = now !== "idle" && now !== "benched";
         return (
           <Text key={c.name}>
-            <Text color={c.benched ? "gray" : colourOf(c)} bold={busy}>
+            <Text color={c.benched ? "gray" : colourOf(c)} bold>
               {busy ? "● " : "○ "}
               {c.name}
             </Text>
@@ -214,7 +218,7 @@ export function App({ store, human, room, seats, flags, onSubmit, skills, liveLi
         {(b) => <BlockView key={b.id} block={b} chip={chipOf(b)} chips={chips} human={human} thoughts={store.thoughts} />}
       </Static>
       {skillFilter ? null : expanded && !asking ? <ThoughtView store={store} members={chips} /> : [...store.live.values()].map((b) => (
-        <BlockView key={b.id} block={b} chip={chipOf(b)} human={human} live maxLines={liveLines} thoughts={store.thoughts} />
+        <BlockView key={b.id} block={b} chip={chipOf(b)} chips={chips} human={human} live maxLines={liveLines} thoughts={store.thoughts} />
       ))}
       <StatusBar chips={chips} doing={store.doing} flags={flags()} room={room} />
       {asking ? (

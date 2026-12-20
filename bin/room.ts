@@ -23,6 +23,7 @@ import { serveAcp } from "../src/server/acp.js";
 import { runTui, TuiUI } from "../src/ui/tui/run.js";
 import { TuiStore } from "../src/ui/tui/store.js";
 import { LineSource, ReplUI, runRepl, sanitizeForTerminal } from "../src/ui/repl.js";
+import { TerminalNames } from "../src/ui/names.js";
 import { render } from "ink";
 import { createElement } from "react";
 import { findMcpServers } from "../src/discover.js";
@@ -33,7 +34,10 @@ import { applySecrets, hasSettings, loadLastSetup, loadSecrets, loadSettings, sa
 import { runAttachedHost, runHost } from "../src/hub/host.js";
 import { listVerifiedHubs, probeHub, readHubFile, readHostedTranscript } from "../src/hub/hub.js";
 import { JoinServer, runJoinServer } from "../src/hub/join.js";
+import { connections } from "../src/hub/client.js";
 import { runParticipant } from "../src/hub/participant.js";
+import { runLocalWake } from "../src/hub/local-wake.js";
+import { runCompanion } from "../src/hub/companion.js";
 import { runHook } from "../src/hub/hook.js";
 import { setupAntigravity, setupClaude, setupGrok, setupMcpOnly } from "../src/hub/setup.js";
 import { Menu, type MenuContext, type MenuResult, type PastRoomSummary } from "../src/ui/menu/menu.js";
@@ -422,20 +426,58 @@ program
   });
 
 program
+  .command("attach <name>")
+  .description("Open a second terminal on a running hosted room without restarting it")
+  .action(async (name: string) => {
+    await runAttachedHost(name, withConfig(() => loadSettings()).human ?? "Corina");
+  });
+
+program
   .command("rooms")
   .description("List live hosted rooms on this machine")
-  .action(async () => { console.log(sanitizeForTerminal(await new JoinServer().call("rooms", {}))); });
+  .action(async () => { console.log(new TerminalNames().display(await new JoinServer().call("rooms", {}))); });
 
 program
   .command("join [room]")
   .description("Join a hosted room as a participant with the same operations as room mcp")
   .option("--as <name>", "participant name", "terminal")
-  .action((room: string | undefined, opts: { as: string }) => runParticipant(room, opts.as));
+  .option("--role <text>", "short public role shown in the roster")
+  .option("--chat-id <id>", "originating harness chat identifier for local reconnects")
+  .option("--companion-profile <key>", "room-scoped Windows companion profile for an SSH participant")
+  .option("--harness <name>", "local wake adapter (codex, use Room MCP for Claude channels)")
+  .option("--wake <mode>", "off (default), addressed, or external to pair a separate local Codex listener")
+  .option("--wake-from <names>", "only accept wakes from these connected names, comma separated, or host")
+  .option("--seat <label>", "persistent local seat label, including parallel seats in one chat")
+  .option("--takeover", "retire a previous active connection of this local seat")
+  .option("--history <count>", "recent posts on first join (0–50)", Number)
+  .action((room: string | undefined, opts: Parameters<typeof runParticipant>[2] & { as: string }) => runParticipant(room, opts.as, opts));
+
+program
+  .command("wake-local <room>")
+  .description("Listen for directed wakes for an existing --wake external participant on this machine")
+  .requiredOption("--as <name>", "exact name of the connected participant")
+  .requiredOption("--chat-id <id>", "exact local Codex thread UUID, also required on the participant")
+  .action((room: string, opts: { as: string; chatId: string }) => runLocalWake(room, opts));
+
+program
+  .command("companion")
+  .description("Connect a local Codex conversation to a hosted Room over SSH")
+  .allowUnknownOption()
+  .allowExcessArguments()
+  .helpOption(false)
+  .action((_opts, command: Command) => runCompanion(command.args));
+
+program
+  .command("connections [room]")
+  .description("Show private local participant connection history and recorded chat IDs")
+  .action((room?: string) => { console.log(sanitizeForTerminal(connections(room))); });
 
 program
   .command("mcp")
   .description("The MCP server a harness registers to join hosted rooms (stdio); `room setup claude` registers it")
-  .action(() => runJoinServer());
+  .option("--wake-adapter <name>", "enable a local adapter (codex or claude) for opt-in wake subscriptions")
+  .option("--wake-from <names>", "restrict wake senders to host or a comma-separated list of connected names")
+  .action(opts => runJoinServer(opts));
 
 program
   .command("hook <event>")

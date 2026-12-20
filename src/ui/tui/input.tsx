@@ -1,6 +1,7 @@
 import { Box, Text, useInput } from "ink";
 import { useState } from "react";
 import { SLASH_COMMANDS } from "../../commands.js";
+import { nameColour } from "../names.js";
 import { sanitizeForTerminal } from "../terminal.js";
 
 export interface InputMember { name: string; colour?: number }
@@ -15,13 +16,15 @@ export function inputSpans(value: string, members: InputMember[]): InputSpan[] {
   if (command && commandNames.has(command[2])) {
     ranges.push({ start: command[1].length, end: command[0].length, colour: "yellow" });
   }
-  const mentions = /```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)|(?:^|[\s(,;:>"'*_])(@([\w-]+)!?)/g;
+  const mentions = /```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)|(?:^|[\s(,;:>"'*_])(@([\w.-]+)!?)/g;
   for (const m of value.matchAll(mentions)) {
     if (!m[1]) continue;
-    const member = members.find((c) => c.name.toLowerCase() === m[2].toLowerCase());
-    if (!member && m[2].toLowerCase() !== "all") continue;
+    const key = m[2].toLowerCase();
+    const name = members.some(c => c.name.toLowerCase() === key) ? key : key.replace(/\.+$/, "");
+    const member = members.find(c => c.name.toLowerCase() === name);
+    if (!member && name !== "all") continue;
     const start = m.index! + m[0].length - m[1].length;
-    ranges.push({ start, end: start + m[1].length, colour: member?.colour === undefined ? "cyan" : `ansi256(${member.colour})` });
+    ranges.push({ start, end: start + (key === name ? m[1].length : 1 + name.length), colour: `ansi256(${member?.colour ?? nameColour(name)})` });
   }
   const spans: InputSpan[] = [];
   let from = 0;
@@ -47,7 +50,7 @@ export function InputText({ value, members, cursor }: { value: string; members: 
         const selected = at >= 0 && at < span.text.length;
         const width = selected ? [...segmenter.segment(span.text.slice(at))][0].segment.length : 0;
         return (
-          <Text key={i} color={span.colour}>
+          <Text key={i} color={span.colour} bold={!!span.colour && span.text.startsWith("@")}>
             {selected ? <>{span.text.slice(0, at)}<Text inverse>{span.text.slice(at, at + width)}</Text>{span.text.slice(at + width)}</> : span.text}
           </Text>
         );

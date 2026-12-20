@@ -8,6 +8,7 @@
 
 export interface MdStyle {
   enabled: boolean;
+  prose?: (text: string) => string;
 }
 
 const esc = (open: string, close: string) => (t: string) => `\u001b[${open}m${t}\u001b[${close}m`;
@@ -30,7 +31,7 @@ function looksLikePath(p: string): boolean {
 }
 
 /** Inline markdown in prose: code spans, links, paths and calls, bold, italics. */
-export function inline(text: string): string {
+export function inline(text: string, prose?: MdStyle["prose"]): string {
   return text
     .split(/(`[^`\n]+`|\[[^\]\n]+\]\([^)\s]+\))/)
     .map((part, i) => {
@@ -39,7 +40,7 @@ export function inline(text: string): string {
         const m = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part)!;
         return m[1] === m[2] ? underline(m[1]) : `${underline(m[1])} ${dim(`(${m[2]})`)}`;
       }
-      return part
+      return (prose ? prose(part) : part)
         .replace(PATH, (p) => (looksLikePath(p) ? code(p) : p))
         .replace(CALL, (c) => code(c))
         .replace(/\*\*([^*\n]+?)\*\*/g, (_, t: string) => bold(t))
@@ -65,14 +66,15 @@ export class MarkdownLines {
       return dim(`${fence[1]}${opening ? `┌─${fence[3] ? ` ${fence[3]} ` : ""}` : "└─"}`);
     }
     if (this.fence) return `${dim("│")} ${block(raw)}`;
+    const render = (s: string) => inline(s, this.style.prose);
     const heading = /^(#{1,6})\s+(.*)$/.exec(raw);
-    if (heading) return heading[1].length === 1 ? bold(underline(inline(heading[2]))) : bold(inline(heading[2]));
+    if (heading) return heading[1].length === 1 ? bold(underline(render(heading[2]))) : bold(render(heading[2]));
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(raw)) return dim("─".repeat(40));
     const quote = /^(\s*)>\s?(.*)$/.exec(raw);
-    if (quote) return `${quote[1]}${dim("│")} ${italic(inline(quote[2]))}`;
+    if (quote) return `${quote[1]}${dim("│")} ${italic(render(quote[2]))}`;
     const bullet = /^(\s*)([-*+])\s+(.*)$/.exec(raw);
-    if (bullet) return `${bullet[1]}${dim("-")} ${inline(bullet[3])}`;
-    return inline(raw);
+    if (bullet) return `${bullet[1]}${dim("-")} ${render(bullet[3])}`;
+    return render(raw);
   }
 
   /** A reply ended: an unclosed fence does not leak into the next one. */

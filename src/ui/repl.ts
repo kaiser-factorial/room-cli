@@ -13,6 +13,7 @@ import type { HumanChoice } from "../permissions.js";
 import { COMMAND_HELP, INPUT_COMMANDS, commandHelp, runCommand, splitLeadingCommand } from "../commands.js";
 import type { Room, RoomUI } from "../room.js";
 import type { PermissionRequestView, SeatEvent, ToolContentView } from "../seat/types.js";
+import { nameColour, TerminalNames } from "./names.js";
 import { seatColour } from "./colours.js";
 import { renderToolContent } from "./render.js";
 import { ToolView } from "./tools.js";
@@ -127,9 +128,6 @@ export class LineSource {
   }
 }
 
-/** Seat name colours, assigned in order of first appearance. */
-const SEAT_COLOURS = [36, 35, 33, 32, 34, 91, 96, 95];
-
 /** ANSI styling, on only for a terminal and never with NO_COLOR set. */
 export function makeStyle(enabled: boolean) {
   const wrap = (open: string, close: string) => (t: string) => (enabled ? `\u001b[${open}m${t}\u001b[${close}m` : t);
@@ -150,6 +148,7 @@ export class ReplUI implements RoomUI {
   private lineStart = true;
   /** The last two characters written, to know whether a blank line is already there. */
   private tail = "\n\n";
+  private readonly names: TerminalNames;
   private readonly colours = new Map<string, (t: string) => string>();
   readonly style: ReturnType<typeof makeStyle>;
   /** Seats' thinking: one short line per run (brief), all of it as it streams (full), or none. */
@@ -173,6 +172,7 @@ export class ReplUI implements RoomUI {
     styled = Boolean((process.stdout as { isTTY?: boolean }).isTTY) && !process.env.NO_COLOR,
   ) {
     this.style = makeStyle(styled);
+    this.names = new TerminalNames(styled);
   }
 
   /** Every write goes through the line source, so one landing over a prompt redraws it. */
@@ -190,14 +190,16 @@ export class ReplUI implements RoomUI {
   /** Colours for seats with their own (by harness, or set in the roster). */
   setSeatColours(colours: Record<string, number | undefined>): void {
     for (const [seat, index] of Object.entries(colours)) {
-      if (index !== undefined) this.colours.set(seat, this.style.palette(index));
+      this.names.add(seat, index);
+      this.colours.set(seat, this.style.palette(index ?? nameColour(seat)));
     }
   }
 
   private colourOf(seat: string): (t: string) => string {
     let c = this.colours.get(seat);
     if (!c) {
-      c = this.style.colour(SEAT_COLOURS[this.colours.size % SEAT_COLOURS.length]);
+      this.names.add(seat);
+      c = this.style.palette(nameColour(seat));
       this.colours.set(seat, c);
     }
     return c;
@@ -398,7 +400,7 @@ export class ReplUI implements RoomUI {
   /** Each seat's markdown renderer: it knows whether that seat is inside a code block. */
   private mdFor(seat: string): MarkdownLines {
     let r = this.md.get(seat);
-    if (!r) this.md.set(seat, (r = new MarkdownLines(this.style)));
+    if (!r) this.md.set(seat, (r = new MarkdownLines({ enabled: this.style.enabled, prose: text => this.names.highlight(text) })));
     return r;
   }
 
@@ -464,7 +466,7 @@ export class ReplUI implements RoomUI {
   /** A seat's mid-turn `post`, whole, under its name. */
   posted(seat: string, text: string): void {
     this.newline();
-    this.out.write(`${this.seatName(seat)} ${this.style.dim("(post)")}: ${sanitizeForTerminal(text)}\n`);
+    this.out.write(`${this.seatName(seat)} ${this.style.dim("(post)")}: ${this.names.display(text)}\n`);
     this.lineStart = true;
     this.speaker = undefined;
   }
