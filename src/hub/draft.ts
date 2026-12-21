@@ -1,19 +1,25 @@
-import type { Interface } from "node:readline";
-import type { TerminalNames } from "../ui/names.js";
-import { sanitizeForTerminal } from "../ui/terminal.js";
+import type { RosterEntry } from "../coordination/model.js";
+import type { InputMember } from "../ui/completion.js";
+import { callHub } from "./client.js";
 
-/** Readline owns the buffer, editing and cursor. Repaint a single visible
- * draft after edits, without writing styling into the submitted line. */
-export function highlightDraft(rl: Interface, names: TerminalNames): void {
-  if (!names.enabled || !process.stdin.isTTY || !process.stdout.isTTY) return;
-  const paint = () => {
-    const line = rl.line;
-    if (!line || rl.cursor !== line.length || rl.getCursorPos().rows || /[\t\r\n]/.test(line)) return;
-    const safe = sanitizeForTerminal(line);
-    if (safe !== line) return;
-    const styled = names.highlight(safe);
-    if (styled !== line) process.stdout.write("\r" + rl.getPrompt() + styled);
+/** A read-only roster, never an inbox read or implicit seat takeover. */
+export async function remoteRoster(hub: { port: number; key: string }, self: string): Promise<InputMember[]> {
+  const result = await callHub<{ human: string; members: RosterEntry[] }>(hub, "who", {}, 1500);
+  return [
+    { name: result.human, human: true },
+    ...result.members.filter(m => !m.disconnected && m.name !== self).map(m => ({
+      name: m.name, joined: !m.managed, benched: m.managed?.state === "benched",
+    })),
+  ];
+}
+
+/** Leave presence notices compact and group consecutive posts by author. */
+export function speakerGaps() {
+  let last: string | undefined;
+  return (speaker: string) => {
+    if (speaker === "room") return "";
+    const gap = last && last !== speaker ? "\n" : "";
+    last = speaker;
+    return gap;
   };
-  process.stdin.on("keypress", paint);
-  rl.once("close", () => process.stdin.off("keypress", paint));
 }

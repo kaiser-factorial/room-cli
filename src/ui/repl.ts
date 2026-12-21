@@ -14,6 +14,7 @@ import { COMMAND_HELP, INPUT_COMMANDS, commandHelp, runCommand, splitLeadingComm
 import type { Room, RoomUI } from "../room.js";
 import type { PermissionRequestView, SeatEvent, ToolContentView } from "../seat/types.js";
 import { nameColour, TerminalNames } from "./names.js";
+import type { DraftPrompt } from "./draft.js";
 import { seatColour } from "./colours.js";
 import { renderToolContent } from "./render.js";
 import { ToolView } from "./tools.js";
@@ -42,12 +43,13 @@ export class LineSource {
    * up: it goes on top, and when answered the prompt beneath comes back
    * with whatever had been typed into it.
    */
-  private readonly stack: Array<{ prompt: string; resolve: (line: string | null) => void; typed?: string }> = [];
+  private readonly stack: Array<{ prompt: string; resolve: (line: string | null) => void; typed?: string; cursor?: number; chat: boolean }> = [];
   private closed = false;
 
   constructor(
     private readonly rl: readline.Interface,
     private readonly out: NodeJS.WritableStream = process.stdout,
+    private readonly draft?: DraftPrompt,
   ) {
     rl.on("line", (line) => {
       const top = this.stack.pop();
@@ -59,8 +61,9 @@ export class LineSource {
       const below = this.stack.at(-1);
       if (below) {
         this.rl.setPrompt(below.prompt);
-        this.rl.prompt();
-        if (below.typed) this.rl.write(below.typed);
+        if (below.typed) Object.assign(this.rl, { line: below.typed, cursor: below.cursor });
+        if (below.chat && this.draft) this.draft.prompt();
+        else this.rl.prompt(true);
         below.typed = undefined;
       }
     });
@@ -75,7 +78,7 @@ export class LineSource {
    * human's own prompt; never for a seat's question, which must be answered
    * by a line typed after it was shown.
    */
-  ask(prompt: string, typedAhead = true): Promise<string | null> {
+  ask(prompt: string, typedAhead = true, chat = false): Promise<string | null> {
     if (typedAhead && this.queue.length && this.stack.length === 0) {
       const line = this.queue.shift()!;
       this.out.write(`${prompt}${line}\n`);
@@ -86,17 +89,20 @@ export class LineSource {
     if (below) {
       // Keep what was typed below, and clear it from the line for the question on top.
       if (this.rl.terminal) {
+        this.draft?.suspend();
         below.typed = this.rl.line;
+        below.cursor = this.rl.cursor;
         this.rl.write(null, { ctrl: true, name: "e" });
         this.rl.write(null, { ctrl: true, name: "u" });
         readline.cursorTo(this.out, 0);
-        readline.clearLine(this.out, 0);
+        readline.clearScreenDown(this.out);
       }
     }
     return new Promise((resolve) => {
-      this.stack.push({ prompt, resolve });
+      this.stack.push({ prompt, resolve, chat });
       this.rl.setPrompt(prompt);
-      this.rl.prompt();
+      if (chat && this.draft) this.draft.prompt();
+      else this.rl.prompt();
     });
   }
 
@@ -120,6 +126,7 @@ export class LineSource {
       this.out.write(text);
       return false;
     }
+    if (this.draft?.writeAbove(text)) return true;
     readline.cursorTo(this.out, 0);
     readline.clearLine(this.out, 0);
     this.out.write(text.endsWith("\n") ? text : text + "\n");
@@ -182,7 +189,7 @@ export class ReplUI implements RoomUI {
       if (this.lines.write(text)) {
         this.lineStart = true;
         this.speaker = undefined;
-        this.tail = "\n";
+        if (!this.tail.endsWith("\n")) this.tail = "\n";
       }
     },
   };
@@ -312,7 +319,9 @@ export class ReplUI implements RoomUI {
   }
 
   private bgLine(seat: string, line: string): void {
-    this.newline();
+    if (this.lastSeat !== seat) this.gap();
+    else this.newline();
+    this.lastSeat = seat;
     const label = this.gutterLabel.get(seat) ?? "(bg)";
     this.out.write(`${this.colourOf(seat)(`▌ ${seat}`)}${label ? ` ${this.style.dim(label)}` : ""} ${line}\n`);
     this.lineStart = true;
@@ -470,7 +479,9 @@ export class ReplUI implements RoomUI {
 
   /** A seat's mid-turn `post`, whole, under its name. */
   posted(seat: string, text: string): void {
-    this.newline();
+    if (this.lastSeat !== seat) this.gap();
+    else this.newline();
+    this.lastSeat = seat;
     this.out.write(`${this.seatName(seat)} ${this.style.dim("(post)")}: ${this.names.display(text)}\n`);
     this.lineStart = true;
     this.speaker = undefined;
@@ -505,7 +516,7 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
   out.write(`room "${room.opts.name}" with ${room.opts.seats.map((s) => ui.seatName(s.name)).join(", ")}. /help for commands.\n`);
   for (;;) {
     ui.gap();
-    const line = await lines.ask(`${ui.style.bold(room.opts.human)}> `);
+    const line = await lines.ask(`${ui.style.bold(room.opts.human)}> `, true, true);
     ui.inputEnded();
     if (line === null) break; // stdin closed
     const text = line.trim();

@@ -7,7 +7,8 @@
  */
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline";
+import { DraftPrompt } from "../src/ui/draft.js";
+import { seatColour } from "../src/ui/colours.js";
 import readline from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
@@ -315,8 +316,12 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     }
     return;
   }
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const lines = new LineSource(rl);
+  const draft: DraftPrompt = new DraftPrompt("native", new TerminalNames(), () => [
+    ...seats.map(s => ({ name: s.name, colour: seatColour(s), benched: room.benched.has(s.name) })),
+    ...room.joinedNames.map(name => ({ name, joined: true })),
+  ]);
+  const { rl } = draft;
+  const lines = new LineSource(rl, process.stdout, draft);
   const ui = new ReplUI(lines);
   const room = await Room.open({ ...base, ui });
   let started = false;

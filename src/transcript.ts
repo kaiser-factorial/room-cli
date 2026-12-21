@@ -117,10 +117,12 @@ export function neutralizeLabels(text: string): string {
  * Render a delta for one seat as the `[Name]: text` block the web app uses.
  * The seat's own entries are skipped: its harness already holds them.
  * `trusted` names whose text is rendered verbatim (the human, the room).
+ * `numbered` labels the entire handoff or just the post that triggered a wake.
  */
-export function renderDelta(entries: Entry[], forSeat: string, trusted: string[] = [], currentContextId?: string, includeUnscopedOwn = false, includeEntryIds = false, allEntries?: Entry[]): string {
+export function renderDelta(entries: Entry[], forSeat: string, trusted: string[] = [], currentContextId?: string, includeUnscopedOwn = false, numbered: boolean | number = false, allEntries?: Entry[]): string {
   const lines: string[] = [];
   for (const e of entries) {
+    const includeEntryIds = numbered === true || numbered === e.id;
     const ownContext = e.from === forSeat && (currentContextId === undefined || e.contextId === currentContextId || (!e.contextId && !includeUnscopedOwn));
     const skipOwn = ownContext && (e.kind === "message" || e.kind === "pass");
     // Keep ordinary handoffs on one line. Actions and tool sequences need

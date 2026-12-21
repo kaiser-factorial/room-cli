@@ -215,7 +215,9 @@ describe("hand-offs", () => {
       expect(room.queued).toEqual(["a"]);
       unblock();
       await Promise.all([command, follow]);
-      expect(fakes.get("a")!.prompts[1]).toContain(`direct post #${id}`);
+      const prompt = fakes.get("a")!.prompts[1];
+      expect(prompt).toContain(`#${id} [Corina]`);
+      expect(prompt.indexOf(`direct post #${id}`)).toBeGreaterThan(prompt.indexOf(`#${id} [Corina]`));
     } finally { unblock(); await room.stop(); }
   });
   it("a seat's tag joins the end of the queue: what the human asked for is answered first", async () => {

@@ -27,7 +27,7 @@ if (resumeIdx >= 0 && !existsSync(statePath)) {
 }
 
 const out: string[] = [];
-const directives = [...prompt.matchAll(/^(?:\[[^\]\n]+\]: )?>> (\w+)(?: (.*))?$/gm)].map((m) => ({ verb: m[1], arg: m[2] ?? "" }));
+const directives = [...prompt.matchAll(/^(?:(?:#\d+ )?\[[^\]\n]+\]: )?>> (\w+)(?: (.*))?$/gm)].map((m) => ({ verb: m[1], arg: m[2] ?? "" }));
 if (directives.length === 0) directives.push({ verb: "say", arg: "ok" });
 for (const d of directives) {
   switch (d.verb) {

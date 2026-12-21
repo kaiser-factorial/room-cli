@@ -1405,7 +1405,7 @@ export class Room {
         `This handoff includes ${delta.length} recent entries${firstId > 1 ? ` starting at #${firstId}; earlier entries are available through the room show tool` : ""}.\n` +
         (pins.length ? `Human-pinned notes (the #id locates the original transcript entry):\n${pins.map((p) => `- #${p.id}: ${p.text}`).join("\n")}\n` : "No pinned notes; older transcript entries remain available through the room show tool.\n");
     }
-    const rendered = renderDelta(delta, name, [this.opts.human, "room"], this.lease ? this.state.contextIds?.[name] : undefined, this.freshSessions.has(name), Boolean(handoff), this.transcript.entries);
+    const rendered = renderDelta(delta, name, [this.opts.human, "room"], this.lease ? this.state.contextIds?.[name] : undefined, this.freshSessions.has(name), handoff ? true : wake?.id, this.transcript.entries);
     const instructions = buildPreamble({
       seat: config,
       seats: this.opts.seats,
@@ -1443,11 +1443,11 @@ export class Room {
     return (
       preamble +
       (handoff ? `${handoff}\n---\n\n` : "") +
-      (wake ? `[room]: ${name}, this turn follows ${wake.reason === "direct" ? "direct post" : wake.reason} #${wake.id}.\n\n` : "") +
       note +
       (cut ? `${cut}\n\n` : "") +
       reminders(sharedEntries(this.transcript.entries.filter(e => e.action)), name, delta) +
       (rendered || `[room]: Your turn. Reply ${PASS} if you have nothing to add.`) +
+      (wake ? `\n\n[room]: ${name}, this turn follows ${wake.reason === "direct" ? "direct post" : wake.reason} #${wake.id}.` : "") +
       (desk ? `\n\n${desk}` : "")
     );
   }

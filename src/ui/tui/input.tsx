@@ -1,19 +1,18 @@
-import { Box, Text, useInput } from "ink";
-import { useState } from "react";
-import { SLASH_COMMANDS } from "../../commands.js";
+import { Box, Text, useInput, usePaste } from "ink";
+import { useRef, useState } from "react";
+import { completionAt, insertChoice, isCommand, pageOf, tokenAt, type InputMember } from "../completion.js";
 import { nameColour } from "../names.js";
 import { sanitizeForTerminal } from "../terminal.js";
 
-export interface InputMember { name: string; colour?: number }
+export type { InputMember } from "../completion.js";
 export interface InputSpan { text: string; colour?: string }
-const commandNames = new Set(SLASH_COMMANDS.flatMap((c) => [c.name, ...(c.aliases ?? [])]));
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /** Recognize whole commands and room mentions, excluding emails and code. */
-export function inputSpans(value: string, members: InputMember[]): InputSpan[] {
+export function inputSpans(value: string, members: InputMember[], cursor?: number): InputSpan[] {
   const ranges: Array<{ start: number; end: number; colour: string }> = [];
   const command = /^(\s*)(\/\S+)/.exec(value);
-  if (command && commandNames.has(command[2])) {
+  if (command && isCommand("native", command[2])) {
     ranges.push({ start: command[1].length, end: command[0].length, colour: "yellow" });
   }
   const mentions = /```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)|(?:^|[\s(,;:>"'*_])(@([\w.-]+)!?)/g;
@@ -25,6 +24,10 @@ export function inputSpans(value: string, members: InputMember[]): InputSpan[] {
     if (!member && name !== "all") continue;
     const start = m.index! + m[0].length - m[1].length;
     ranges.push({ start, end: start + (key === name ? m[1].length : 1 + name.length), colour: `ansi256(${member?.colour ?? nameColour(name)})` });
+  }
+  const token = cursor === undefined ? undefined : tokenAt(value, cursor);
+  if (token && !ranges.some(r => r.start === token.start)) {
+    ranges.push({ ...token, colour: token.prefix.startsWith("/") ? "yellow" : "cyan" });
   }
   const spans: InputSpan[] = [];
   let from = 0;
@@ -43,14 +46,14 @@ export function InputText({ value, members, cursor }: { value: string; members: 
   let offset = 0;
   return (
     <Text>
-      {inputSpans(value, members).map((span, i) => {
+      {inputSpans(value, members, cursor).map((span, i) => {
         const start = offset;
         offset += span.text.length;
         const at = cursor === undefined ? -1 : cursor - start;
         const selected = at >= 0 && at < span.text.length;
         const width = selected ? [...segmenter.segment(span.text.slice(at))][0].segment.length : 0;
         return (
-          <Text key={i} color={span.colour} bold={!!span.colour && span.text.startsWith("@")}>
+          <Text key={i} color={span.colour} bold={!!span.colour}>
             {selected ? <>{span.text.slice(0, at)}<Text inverse>{span.text.slice(at, at + width)}</Text>{span.text.slice(at + width)}</> : span.text}
           </Text>
         );
@@ -67,33 +70,45 @@ export function RoomInput({ value, onChange, onSubmit, members, human }: {
   members: InputMember[];
   human: string;
 }) {
-  const [cursor, setCursor] = useState(value.length);
-  const [selected, setSelected] = useState(0);
-  const [dismissed, setDismissed] = useState(false);
-  const prefix = /^\s*(\/[^\s]*)$/.exec(value)?.[1];
-  const matches = !dismissed && prefix
-    ? SLASH_COMMANDS.filter((c) => c.name.startsWith(prefix) || c.aliases?.some((a) => a.startsWith(prefix)))
-    : [];
-  const picked = Math.min(selected, Math.max(0, matches.length - 1));
-  const edit = (text: string, at: number) => {
-    onChange(text);
-    setCursor(at);
-    setSelected(0);
-    setDismissed(false);
+  // Ink can deliver several key events from one read before React renders.
+  // Keep the in-progress edit synchronous so Down, Tab and text compose.
+  const [state, setState] = useState({ value, at: value.length, selected: 0, dismissed: false });
+  const latest = useRef(state);
+  const update = (next: typeof state) => {
+    latest.current = next;
+    setState(next);
+  };
+  const edit = (value: string, at: number) => {
+    update({ value, at, selected: 0, dismissed: false });
+    onChange(value);
+  };
+  const menu = ({ value, at, selected, dismissed }: typeof state) => {
+    const match = dismissed ? undefined : completionAt(value, at, "native", members);
+    const count = match?.choices.length ?? 0;
+    return { match, count, picked: Math.min(selected, Math.max(0, count - 1)) };
   };
   const complete = () => {
-    const c = matches[picked];
-    if (!c) return;
-    const text = `${value.match(/^\s*/)?.[0] ?? ""}${c.name} `;
-    edit(text, text.length);
+    const { match, count, picked } = menu(latest.current);
+    if (!match || !count) return;
+    const result = insertChoice(latest.current.value, match, match.choices[picked]);
+    edit(result.value, result.cursor);
   };
+  const insert = (input: string) => {
+    const { value, at } = latest.current;
+    const text = sanitizeForTerminal(input);
+    if (text) edit(value.slice(0, at) + text + value.slice(at), at + text.length);
+  };
+  // Bracketed paste stays literal, even when it contains tabs or newlines.
+  usePaste(insert);
   useInput((input, key) => {
-    const at = Math.min(cursor, value.length);
+    const { value, at } = latest.current;
+    const { match, count, picked } = menu(latest.current);
+    const move = (at: number) => update({ value, at, selected: 0, dismissed: false });
     const boundaries = [...segmenter.segment(value)].map((s) => s.index).concat(value.length);
     const previous = boundaries.findLast((n) => n < at) ?? 0;
     const next = boundaries.find((n) => n > at) ?? value.length;
     if (key.ctrl) {
-      if (input === "a") setCursor(0);
+      if (input === "a") move(0);
       else if (input === "u") edit(value.slice(at), 0);
       else if (input === "k") edit(value.slice(0, at), at);
       else if (input === "w") {
@@ -103,43 +118,46 @@ export function RoomInput({ value, onChange, onSubmit, members, human }: {
       // Ctrl+E and Ctrl+C belong to the room, never to the draft.
       return;
     }
+    if (key.escape) { update({ ...latest.current, dismissed: true }); return; }
     if (key.meta || key.super || key.pageUp || key.pageDown) return;
-    if (key.escape) { setDismissed(true); return; }
     if (key.upArrow || key.downArrow) {
-      if (matches.length) setSelected((picked + (key.upArrow ? -1 : 1) + matches.length) % matches.length);
+      if (count) update({ ...latest.current, selected: (picked + (key.upArrow ? -1 : 1) + count) % count });
       return;
     }
     if (key.tab) { complete(); return; }
     if (key.return) {
       // Completing a partial command never executes it on the same keypress.
-      if (matches.length && prefix && !commandNames.has(prefix)) { complete(); return; }
+      if (count && (!match?.exact || picked !== 0)) { complete(); return; }
       edit("", 0);
       onSubmit(value);
       return;
     }
-    if (key.home) { setCursor(0); return; }
-    if (key.end) { setCursor(value.length); return; }
-    if (key.leftArrow) { setCursor(previous); return; }
-    if (key.rightArrow) { setCursor(next); return; }
+    if (key.home) { move(0); return; }
+    if (key.end) { move(value.length); return; }
+    if (key.leftArrow) { move(previous); return; }
+    if (key.rightArrow) { move(next); return; }
     if (key.backspace) { edit(value.slice(0, previous) + value.slice(at), previous); return; }
     if (key.delete) { edit(value.slice(0, at) + value.slice(next), at); return; }
-    const text = sanitizeForTerminal(input);
-    if (text) edit(value.slice(0, at) + text + value.slice(at), at + text.length);
+    for (const [i, text] of input.split("\t").entries()) {
+      if (i) complete();
+      insert(text);
+    }
   });
-  const from = Math.floor(picked / 6) * 6;
+  const { match, count, picked } = menu(state);
+  const page = match && count ? pageOf(match, picked) : undefined;
   return (
     <Box flexDirection="column">
-      {matches.length > 0 ? (
+      {page && (
         <Box flexDirection="column" marginTop={1}>
-          <Text dimColor>{`Commands ${from + 1}–${Math.min(from + 6, matches.length)} of ${matches.length} · ↑↓ choose · Tab complete · Esc dismiss`}</Text>
-          {matches.slice(from, from + 6).map((c, i) => (
-            <Text key={c.name} inverse={from + i === picked}>
-              {from + i === picked ? "› " : "  "}<Text color="yellow">{c.name}</Text>{c.args ? ` ${c.args}` : ""}<Text dimColor>{`  ${c.description}`}</Text>
+          <Text dimColor wrap="truncate-end">{page.title}</Text>
+          {page.rows.map((c, i) => (
+            <Text key={c.name} inverse={page.from + i === picked} wrap="truncate-end">
+              {page.from + i === picked ? "› " : "  "}<Text bold color={c.colour === undefined ? "yellow" : `ansi256(${c.colour})`}>{c.name}</Text>{c.args ? ` ${c.args}` : ""}<Text dimColor>{`  ${c.description}`}</Text>
             </Text>
           ))}
         </Box>
-      ) : null}
-      <Box><Text bold>{`${human}> `}</Text><InputText value={value} members={members} cursor={Math.min(cursor, value.length)} /></Box>
+      )}
+      <Box><Text bold>{`${human}> `}</Text><InputText value={value} members={members} cursor={state.at} /></Box>
     </Box>
   );
 }

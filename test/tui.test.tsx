@@ -145,6 +145,42 @@ describe("TUI app", () => {
     ui.unmount();
   });
 
+  it("picks native and joined participants in the same draft without sending on selection", async () => {
+    const got: string[] = [];
+    const store = new TuiStore();
+    const seats = () => [...chips(), { name: "Mac-Coding", joined: true, benched: false, background: false }];
+    const ui = render(<App store={store} human="Corina" room="r" seats={seats} flags={() => []} onSubmit={t => got.push(t)} />);
+    await tick();
+    ui.stdin.write("ask @");
+    await tick();
+    expect(strip(ui.lastFrame())).toContain("Mention 1–4");
+    expect(strip(ui.lastFrame())).toContain("@Mac-Coding  joined");
+    expect(strip(ui.lastFrame())).toContain("@all  everyone");
+    store.posted("Mac-Coding", "incoming");
+    await tick();
+    for (const key of ["mAc", "\r", "@cl", "\t"]) { ui.stdin.write(key); await tick(); }
+    expect(got).toEqual([]);
+    expect(strip(ui.lastFrame())).toContain("Corina> ask @Mac-Coding @claude");
+    ui.stdin.write("ready");
+    await tick();
+    ui.stdin.write("\r");
+    await tick();
+    expect(got).toEqual(["ask @Mac-Coding @claude ready"]);
+    ui.unmount();
+  });
+
+  it("handles a batched arrow, Tab and text without posting a tab or completing a bracketed paste", async () => {
+    const got: string[] = [];
+    const ui = render(<App store={new TuiStore()} human="Operator" room="r" seats={chips} flags={() => []} onSubmit={t => got.push(t)} />);
+    await tick();
+    for (const key of ["hey @", "\x1b[B\tstatus", "\r", "\x1b[200~@cl\tstatus\x1b[201~", "\r"]) {
+      ui.stdin.write(key);
+      await tick();
+    }
+    expect(got).toEqual(["hey @grok status", "@cl\tstatus"]);
+    ui.unmount();
+  });
+
   it("filters all built-in commands, completes a selection, then submits plain text", async () => {
     const got: string[] = [];
     const ui = render(<App store={new TuiStore()} human="Corina" room="r" seats={chips} flags={() => []} onSubmit={(t) => got.push(t)} />);

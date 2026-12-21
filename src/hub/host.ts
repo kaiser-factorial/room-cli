@@ -4,8 +4,8 @@
  * that joined through `room mcp`; nothing here starts or stops them.
  */
 import { parsePost, resolveReply } from "@kaiser-factorial/room-protocol";
-import { createInterface } from "node:readline";
-import { highlightDraft } from "./draft.js";
+import { DraftPrompt } from "../ui/draft.js";
+import { remoteRoster, speakerGaps } from "./draft.js";
 import { TerminalNames, terminalColour } from "../ui/names.js";
 import { MarkdownLines } from "../ui/markdown.js";
 import { sanitizeForTerminal } from "../ui/terminal.js";
@@ -40,10 +40,13 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
   names.add(human);
   const print = (text: string) => console.log(names.display(text));
   const muted = (text: string) => colour ? `\x1b[38;5;244m${text}\x1b[39m` : text;
-  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: colour ? "\u001b[2m›\u001b[22m " : "> " });
-  highlightDraft(rl, names);
+  const draft = new DraftPrompt("host", names, () => hub.connected().map(p => ({ name: p.name, joined: true })),
+    colour ? "\x1b[2m›\x1b[22m " : "> ");
+  const { rl } = draft;
+  const gap = speakerGaps();
   const show = (m: HubMessage) => {
     for (const target of m.to) names.add(target);
+    const padding = gap(m.from);
     if (m.from === human) return;
     names.add(m.from);
     const md = new MarkdownLines({ enabled: colour, prose: text => names.highlight(text) });
@@ -55,9 +58,8 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
     const reTag = m.re !== undefined ? muted(` ↳ #${m.re}`) + names.highlight(parentSnippet) : "";
     const body = safeText.split("\n").map((l) => md.line(l));
     const head = m.from === "room" ? muted("· ") + names.display(safeText) : `#${m.id} ${names.highlight(safeFrom)}>${reTag} ${body[0]}`;
-    // On a terminal, clear the half-typed prompt line first; piped output gets plain lines.
-    process.stdout.write(`${process.stdout.isTTY ? "\r\u001b[K" : ""}${head}\n${m.from === "room" ? "" : body.slice(1).map((l) => `  ${l}\n`).join("")}`);
-    if (process.stdout.isTTY) rl.prompt(true);
+    const output = padding + head + "\n" + (m.from === "room" ? "" : body.slice(1).map((l) => `  ${l}\n`).join(""));
+    if (!draft.writeAbove(output, m.from !== "room")) process.stdout.write(output);
   };
   const requestedHistory = o.history ?? 10;
   const count = Number.isSafeInteger(requestedHistory) && requestedHistory >= 0 ? Math.min(requestedHistory, 50) : 10;
@@ -73,10 +75,10 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
   if (holds.length) print("Active holds:\n" + holds.map(messageLine).join("\n"));
   if (earlier.length) {
     console.log(muted(`· the last ${earlier.length} messages:`));
-    for (const m of earlier) (m.from === human ? print(messageLine(m)) : show(m));
+    for (const m of earlier) (m.from === human ? print(gap(m.from) + messageLine(m)) : show(m));
   }
   const unsubscribe = hub.onMessage(show);
-  if (process.stdout.isTTY) rl.prompt();
+  if (process.stdout.isTTY) draft.prompt();
   await new Promise<void>((resolve) => {
     rl.on("line", (line) => {
       const t = line.trim();
@@ -98,7 +100,7 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
         } else if (t.startsWith("/history") || t.startsWith("/thread")) {
           const args = historyArgs(t);
           const page = hub.history(args);
-          print((page.messages.map(messageLine).join("\n") || "No entries in that range.") + continuation(page, args));
+          print((page.messages.map(messageLine).join("\n\n") || "No entries in that range.") + continuation(page, args));
         } else if (t.startsWith("/pin")) {
           const pin = pinCommand(t === "/pins" ? "/pin list" : t);
           if (!pin) print("Use /pin add <text>, /pin list, or /pin remove <id>.");
@@ -118,7 +120,7 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
           }
         }
       } catch (err) { print((err as Error).message); }
-      if (process.stdout.isTTY) rl.prompt();
+      if (process.stdout.isTTY) draft.prompt();
     });
     const close = () => rl.close();
     process.once("SIGTERM", close);
@@ -153,11 +155,15 @@ export async function runAttachedHost(name: string, human: string, o: { history?
   const names = new TerminalNames();
   names.add(info.human);
   names.add(joined.name);
-  const print = (text: string) => console.log(names.display(text));
+  const draft = new DraftPrompt("attach", names, () => remoteRoster(info, joined.name));
+  const { rl } = draft;
+  const gap = speakerGaps();
+  const print = (text: string) => {
+    const display = names.display(text);
+    if (!draft.writeAbove(display)) console.log(display);
+  };
   print(`Attached to shared room ${name} as ${joined.name}. The host human is ${info.human}. Tag with @name; /re <id> <text> to reply; /history, /who, /pin list, /quit to leave this view.`);
-  if (first.messages.length) print(first.messages.map(messageLine).join("\n\n"));
-  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
-  highlightDraft(rl, names);
+  if (first.messages.length) print(first.messages.map(m => gap(m.from) + messageLine(m)).join("\n"));
   let closed = false;
   rl.once("close", () => { closed = true; });
   let polling = false;
@@ -168,8 +174,7 @@ export async function runAttachedHost(name: string, human: string, o: { history?
       const r = await callHub<HubHistoryPage>(info, "history", { after: seen, limit: 50 }, 1500);
       if (!closed && r.messages.length) {
         seen = r.messages.at(-1)!.id;
-        for (const m of r.messages) print(messageLine(m));
-        if (process.stdout.isTTY) rl.prompt(true);
+        print(r.messages.map(m => gap(m.from) + messageLine(m)).join("\n"));
       }
     } catch {
       print(`Room ${name} is no longer hosted.`);
@@ -177,7 +182,7 @@ export async function runAttachedHost(name: string, human: string, o: { history?
     } finally { polling = false; }
   };
   const timer = setInterval(() => void poll(), 1000);
-  if (process.stdout.isTTY) rl.prompt();
+  if (process.stdout.isTTY) draft.prompt();
   await new Promise<void>((resolve) => {
     rl.on("line", (line) => {
       const t = line.trim();
@@ -191,7 +196,7 @@ export async function runAttachedHost(name: string, human: string, o: { history?
         } else if (t.startsWith("/history") || t.startsWith("/thread")) {
           const args = historyArgs(t);
           const page = await callHub<HubHistoryPage>(info, "history", args);
-          print((page.messages.map(messageLine).join("\n") || "No entries in that range.") + continuation(page, args));
+          print((page.messages.map(messageLine).join("\n\n") || "No entries in that range.") + continuation(page, args));
         } else if (t.startsWith("/pin")) {
           const p = pinCommand(t);
           if (p?.action === "list") {
@@ -206,7 +211,7 @@ export async function runAttachedHost(name: string, human: string, o: { history?
           print(receipt(m));
         }
       };
-      void run().catch((err) => print((err as Error).message)).finally(() => { if (!closed && process.stdout.isTTY) rl.prompt(); });
+      void run().catch((err) => print((err as Error).message)).finally(() => { if (!closed && process.stdout.isTTY) draft.prompt(); });
     });
     rl.once("close", resolve);
     process.once("SIGTERM", () => rl.close());

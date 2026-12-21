@@ -261,13 +261,24 @@ terminal UI built with Ink:
   completed turns. **PgUp/PgDn** scroll through it; the view follows new
   text when you are at the bottom. Brief display keeps its full text for
   expansion, and your input draft stays in place.
-- Type **/** to browse built-in commands. The list filters as you type;
-  **↑↓** selects, **Tab** completes, and **Esc** dismisses it. Enter on a
-  partial command completes it; Enter on a complete command submits it.
-  Recognized commands turn **yellow**. Known **@mentions** use that member's
-  color, including custom roster colors and urgent `@name!` mentions.
 - Ctrl+C cancels the running round; a second Ctrl+C quits.
 - Same commands as the REPL, including `/show`, `/verbose`, `/thoughts`.
+
+### Mentions and commands
+
+In the full-screen UI and interactive `room start`, `resume`, `host`,
+`attach` and `join` prompts, type **@** to pick someone in the room or
+start a line with **/** to browse commands available in that terminal.
+Type more letters to narrow the list. **↑↓** selects, **Tab** inserts the
+selection and **Esc** closes the list without touching your draft. Enter
+completes a partial choice. Enter again to send or run it. A fully typed
+name or command still submits on the first Enter.
+
+Commands appear in yellow and mentions use each participant's color.
+The list follows connected participants, including joined chats in a
+hybrid room. Opening it leaves unread posts alone. A blank line separates
+different speakers. Set `NO_COLOR=1` for plain labels with a selection
+arrow. Piped input, MCP and SSH control messages skip the picker.
 
 ## Commands
 

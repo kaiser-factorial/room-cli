@@ -233,7 +233,7 @@ export function App({ store, human, room, seats, flags, onSubmit, skills, liveLi
             members={chips}
             human={human}
           />
-          <Text dimColor>{`/ commands · Ctrl+E ${expanded ? "collapse" : "expand"} thinking`}</Text>
+          <Text dimColor>{`@ people · / commands · Ctrl+E ${expanded ? "collapse" : "expand"} thinking`}</Text>
         </Box>
       ) : null}
       {skillFilter ? <SkillPicker skills={skills?.() ?? []} filter={skillFilter} onClose={() => setSkillFilter(undefined)} active={!asking} /> : null}

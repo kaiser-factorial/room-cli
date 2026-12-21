@@ -1,6 +1,6 @@
 /** Terminal adapter for the same hosted session used by room mcp. */
-import { createInterface } from "node:readline";
-import { highlightDraft } from "./draft.js";
+import { DraftPrompt } from "../ui/draft.js";
+import { remoteRoster } from "./draft.js";
 import { parsePost } from "@kaiser-factorial/room-protocol";
 import { sanitizeForTerminal } from "../ui/terminal.js";
 import { TerminalNames } from "../ui/names.js";
@@ -50,8 +50,11 @@ export async function runParticipant(room: string | undefined, as: string, optio
   const names = new TerminalNames();
   names.add(as);
   const print = (text: string) => console.log(names.display(text));
-  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
-  highlightDraft(rl, names);
+  const draft = new DraftPrompt("join", names, () => {
+    const me = session.membership;
+    return me ? remoteRoster(me, me.name) : [];
+  });
+  const { rl } = draft;
   const relay = !process.stdin.isTTY && !process.stdout.isTTY
     ? new CompanionRelay(line => process.stdout.write(line)) : undefined;
   // Delivery receipts must not queue behind an unrelated foreground /wait.
@@ -68,7 +71,7 @@ export async function runParticipant(room: string | undefined, as: string, optio
     print(help);
     if (relay) print("Room companion v1 available.");
     for (;;) {
-      if (process.stdin.isTTY) rl.prompt();
+      if (process.stdin.isTTY) draft.prompt();
       const { done, value } = await input.next();
       if (done) break;
       const line = value.trim();
