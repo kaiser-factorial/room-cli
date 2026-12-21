@@ -275,10 +275,39 @@ completes a partial choice. Enter again to send or run it. A fully typed
 name or command still submits on the first Enter.
 
 Commands appear in yellow and mentions use each participant's color.
-The list follows connected participants, including joined chats in a
-hybrid room. Opening it leaves unread posts alone. A blank line separates
-different speakers. Set `NO_COLOR=1` for plain labels with a selection
-arrow. Piped input, MCP and SSH control messages skip the picker.
+A blank line separates different speakers. Set `NO_COLOR=1` for plain
+labels with a selection arrow. Piped input, MCP and SSH control messages
+skip the picker.
+
+#### Delivery and wake status
+
+Type **@** to see each seat's current state alongside your latest direct
+post to that seat. Status stays visible while you write. After a direct
+post, up to two receipts refresh once a second for 30 seconds or until
+you start the next draft. **Esc** dismisses them. Open **@** again to
+check later. Checking the roster leaves inboxes and wake requests alone.
+
+```text
+› @Coding       ● native · working · #41 running
+  @Coordinator  ● joined · listening · #39 read · wake queued · reply #40
+  @QA           ● joined · wake off · #38 unread
+Offline · reconnect to mention @Reviewer
+```
+
+- **Native** shows the scheduler's state. A finished turn can end in a pass.
+  `cursor passed` means the seat advanced through that post without a
+  matching wake outcome on record.
+- **Joined** means the seat is connected. `listening` means a wake listener
+  is currently waiting. `registered` means an adapter is configured but
+  Room sees no active listener. `waiting` marks a foreground inbox wait.
+  With `wake off` or `no wake from you`, the seat can still read the inbox.
+  Disconnected saved seats need to reconnect before you can pick them.
+- **Wake claimed**, **queued** and **emitted** describe delivery to the
+  adapter or harness. **Read** means the joined inbox advanced through that
+  post. Only an explicit reply from the same seat gets a `reply #` link.
+  A wake or read alone doesn't establish that the task was completed.
+  Broadcasts don't replace direct receipts or trigger joined wakes.
+  Use `/who` or `/status` for the full roster and wake details.
 
 ## Commands
 

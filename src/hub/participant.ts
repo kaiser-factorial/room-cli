@@ -46,13 +46,13 @@ export async function runParticipant(room: string | undefined, as: string, optio
     const saved = savedCliChat(room, id => companionProfile(room, id) === key, env);
     options = saved ? { ...options, chatId: saved } : { ...options, seat: "win-" + key };
   }
-  const session = new JoinServer({ env, transport: "cli", harness: () => process.pid });
+  const session = new JoinServer({ env, transport: "cli", harness: () => process.pid, posted: m => draft.posted(m) });
   const names = new TerminalNames();
   names.add(as);
   const print = (text: string) => console.log(names.display(text));
-  const draft = new DraftPrompt("join", names, () => {
+  const draft: DraftPrompt = new DraftPrompt("join", names, () => {
     const me = session.membership;
-    return me ? remoteRoster(me, me.name) : [];
+    return me ? remoteRoster(me, me.name, me.token) : [];
   });
   const { rl } = draft;
   const relay = !process.stdin.isTTY && !process.stdout.isTTY

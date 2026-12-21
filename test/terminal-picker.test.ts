@@ -1,6 +1,7 @@
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { completionAt, insertChoice, tokenAt } from "../src/ui/completion.js";
+import { completionAt, insertChoice, mentionHints, needsRoster, tokenAt, type InputMember } from "../src/ui/completion.js";
+import { pickerMembers, receiptDuration } from "../src/ui/delivery.js";
 import { DraftPrompt, styledDraft } from "../src/ui/draft.js";
 import { TerminalNames } from "../src/ui/names.js";
 import { LineSource } from "../src/ui/repl.js";
@@ -12,6 +13,31 @@ const names = (text: string, mode: "native" | "host" | "attach" | "join") =>
   completionAt(text, text.length, mode, members)?.choices.map(c => c.name);
 
 describe("Room draft matching", () => {
+  it("keeps offline names unselectable and never autocompletes @Al to a broadcast", () => {
+    const roster = [{ name: "Alice", offline: true }];
+    const match = completionAt("@Al", 3, "host", roster)!;
+    expect(match.notice).toContain("reconnect to mention @Alice");
+    expect(match.choices).toEqual([]);
+    expect(completionAt("@all", 4, "host", roster)?.exact).toBe(true);
+    expect(needsRoster("a@b.com", 7)).toBe(false);
+    expect(needsRoster("\x60@QA.1\x60", 7)).toBe(false);
+  });
+
+  it("shows compact, safe direct status hints, only for the matching post or drafted names", () => {
+    const base = { unread: 0, addressed: 0, contact: "", waiting: false };
+    const roster = pickerMembers([
+      { ...base, name: "QA.1", delivery: { id: 7, cursorPassed: true }, wake: { adapter: "test", state: "listening", last: { id: 7, outcome: "failed" } } },
+      { ...base, name: "Coding", delivery: { id: 8, cursorPassed: false }, wake: { adapter: "test", state: "registered", last: { id: 8, outcome: "\x1b[2J" } } },
+      { ...base, name: "Bad\nName" },
+    ]);
+    expect(roster).toHaveLength(2);
+    expect(mentionHints("@qa.1. @QA.1 \x60@Coding\x60", roster)).toMatchObject([
+      { name: "@QA.1", description: "joined · listening · #7 read · wake failed" },
+    ]);
+    expect(mentionHints("", roster, 8)).toMatchObject([{ name: "@Coding", description: "joined · registered · #8 unread" }]);
+    expect(mentionHints("", roster, 11)).toEqual([]);
+  });
+
   it("filters the live room roster case-insensitively, respecting name boundaries and single recipients", () => {
     expect(names("Thanks, @", "host")).toEqual(["@Claude", "@Mac-Coding", "@QA.1", "@all"]);
     expect(names("@mAc-", "native")).toEqual(["@Mac-Coding"]);
@@ -65,9 +91,10 @@ describe("Room draft matching", () => {
 const prompts: DraftPrompt[] = [];
 afterEach(() => {
   for (const p of prompts.splice(0)) p.rl.close();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
 });
-function terminal(tty = true) {
+function terminal(tty = true, read: () => InputMember[] | Promise<InputMember[]> = () => members, colour = true) {
   // Node reads TERM directly when deciding how to interpret control keys.
   vi.stubEnv("TERM", "xterm-256color");
   const stdin = Object.assign(new PassThrough(), {
@@ -76,8 +103,8 @@ function terminal(tty = true) {
   const stdout = Object.assign(new PassThrough(), { isTTY: tty, columns: 80, rows: 18 });
   let output = "";
   stdout.on("data", chunk => { output += chunk.toString(); });
-  const roster = vi.fn(() => members);
-  const editor = new DraftPrompt("native", new TerminalNames(true), roster, "> ",
+  const roster = vi.fn(read);
+  const editor = new DraftPrompt("native", new TerminalNames(colour), roster, "> ",
     { stdin, stdout } as unknown as NodeJS.Process);
   prompts.push(editor);
   const sent: string[] = [];
@@ -88,6 +115,54 @@ function terminal(tty = true) {
 }
 
 describe("readline picker", () => {
+  it("selects the first seat on open, follows a selection across roster refreshes and keeps receipts out of the draft", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+    let current: InputMember[] = members;
+    const { editor, type, sent, frame, roster } = terminal(true, () => current, false);
+    editor.prompt();
+    await type("@");
+    expect(frame()).toContain("› @Claude");
+    await type("\x1b[B");
+    current = [{ name: "Mac-Coding", deliveryId: 8, status: { description: "#8 unread · wake queued", tone: 77 } }, ...members.slice(0, 1)];
+    vi.advanceTimersByTime(1000);
+    expect(frame()).toContain("› @Mac-Coding  ● #8 unread · wake queued");
+    await type("\thello");
+    expect(frame()).toContain("● #8 unread");
+    await type("\r");
+    expect(sent).toEqual(["@Mac-Coding hello"]);
+    current = [{ name: "Mac-Coding", deliveryId: 9, status: { description: "#9 unread", tone: 77 } }];
+    editor.posted({ id: 9, to: ["Mac-Coding"] });
+    editor.prompt();
+    expect(frame()).toContain("#9 unread");
+    current[0] = { ...current[0], status: { description: "#9 read · reply #10", tone: 77 } };
+    vi.advanceTimersByTime(1000);
+    expect(frame()).toContain("#9 read · reply #10");
+    vi.advanceTimersByTime(receiptDuration);
+    expect(frame()).not.toContain("#9");
+    roster.mockClear();
+    vi.advanceTimersByTime(1000);
+    expect(roster).not.toHaveBeenCalled();
+  });
+
+  it("removes stale options on remote failure and recovers without initially focusing @all", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let fail = false;
+    const { editor, type, frame } = terminal(true, async () => {
+      if (fail) throw new Error("offline");
+      return members;
+    }, false);
+    editor.prompt();
+    await type("@");
+    expect(frame()).toContain("› @Claude");
+    fail = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(frame()).toContain("Roster unavailable");
+    expect(frame()).not.toContain("@all");
+    fail = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(frame()).toContain("› @Claude");
+  });
+
   it("preserves selection across incoming output and submits the completed text once", async () => {
     const { editor, type, sent, frame, stdin } = terminal();
     editor.prompt();

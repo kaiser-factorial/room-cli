@@ -5,6 +5,7 @@
  */
 import { parsePost, resolveReply } from "@kaiser-factorial/room-protocol";
 import { DraftPrompt } from "../ui/draft.js";
+import { pickerMembers } from "../ui/delivery.js";
 import { remoteRoster, speakerGaps } from "./draft.js";
 import { TerminalNames, terminalColour } from "../ui/names.js";
 import { MarkdownLines } from "../ui/markdown.js";
@@ -40,7 +41,7 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
   names.add(human);
   const print = (text: string) => console.log(names.display(text));
   const muted = (text: string) => colour ? `\x1b[38;5;244m${text}\x1b[39m` : text;
-  const draft = new DraftPrompt("host", names, () => hub.connected().map(p => ({ name: p.name, joined: true })),
+  const draft = new DraftPrompt("host", names, () => pickerMembers(hub.pickerRoster()),
     colour ? "\x1b[2m›\x1b[22m " : "> ");
   const { rl } = draft;
   const gap = speakerGaps();
@@ -77,7 +78,10 @@ export async function runHost(name: string, human: string, o: { colour?: boolean
     console.log(muted(`· the last ${earlier.length} messages:`));
     for (const m of earlier) (m.from === human ? print(gap(m.from) + messageLine(m)) : show(m));
   }
-  const unsubscribe = hub.onMessage(show);
+  const unsubscribe = hub.onMessage(m => {
+    if (m.from === human) draft.posted(m);
+    show(m);
+  });
   if (process.stdout.isTTY) draft.prompt();
   await new Promise<void>((resolve) => {
     rl.on("line", (line) => {
@@ -155,7 +159,7 @@ export async function runAttachedHost(name: string, human: string, o: { history?
   const names = new TerminalNames();
   names.add(info.human);
   names.add(joined.name);
-  const draft = new DraftPrompt("attach", names, () => remoteRoster(info, joined.name));
+  const draft = new DraftPrompt("attach", names, () => remoteRoster(info, joined.name, joined.token));
   const { rl } = draft;
   const gap = speakerGaps();
   const print = (text: string) => {
@@ -208,6 +212,7 @@ export async function runAttachedHost(name: string, human: string, o: { history?
           const post = t.startsWith("/post ") ? { text: t.slice(6), re: undefined } : parsePost(t);
           if (!action && t.startsWith("/") && !t.startsWith("/post ") && post.re === undefined) throw new Error("Use /re ID TEXT or /post TEXT.");
           const m = await callHub<HubMessage>(info, action ? "coordinate" : "post", { ...(action ?? post), token: joined.token });
+          draft.posted(m);
           print(receipt(m));
         }
       };

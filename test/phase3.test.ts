@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Room, type RoomUI } from "../src/room.js";
 import { runCommand } from "../src/commands.js";
+import { pickerMembers } from "../src/ui/delivery.js";
 import { scanMentions } from "../src/scheduler.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent } from "../src/seat/types.js";
 
@@ -156,6 +157,7 @@ describe("hand-offs", () => {
       await task.done;
       room.coordinate({ kind: "cancel", id: task.message.id, text: "withdraw" });
       expect(room.who()).toContain("wake acp paused");
+      expect(pickerMembers(room.pickerRoster())[0].status?.description).toMatch(/wakes paused · #\d+ queued/);
       expect(room.queued).toEqual(["a"]);
       expect(room.roundRunning).toBe(false);
       expect(fakes.get("a")!.prompts).toHaveLength(0);
@@ -195,6 +197,7 @@ describe("hand-offs", () => {
       expect(fakes.get("a")!.prompts).toHaveLength(0);
       await room.wakeSeat("a");
       expect(room.who()).toContain("direct · failed");
+      expect(pickerMembers(room.pickerRoster())[0].status?.description).toMatch(/benched · #\d+ failed$/);
       expect(room.benched.has("a")).toBe(true);
       await room.pauseWakes(true);
       await room.pauseWakes(false);

@@ -47,7 +47,8 @@ export function storedMessage(m: HubMessage, raw: Partial<SharedMessage>): Share
 
 export interface RosterEntry {
   managed?: { state: string; cursor: number; lastAddressed?: number };
-  wake?: { adapter: string; state: "listening" | "registered" | "paused" | "ready" | "benched" | "background"; last?: { id: number; outcome: string; read?: boolean } };
+  wake?: { adapter: string; state: "listening" | "registered" | "paused" | "ready" | "benched" | "background"; acceptsSender?: boolean; last?: { id: number; outcome: string; read?: boolean } };
+  delivery?: { id: number; cursorPassed: boolean; reply?: number };
   name: string;
   harness?: string;
   unread: number;
@@ -58,6 +59,16 @@ export interface RosterEntry {
   lastAck?: { id: number; revision?: string };
   role?: string;
   disconnected?: boolean;
+}
+
+/** Only attribute a direct post and its linked response to these exact seats.
+ * Neither recent activity nor a later occupant of the name is a receipt. */
+export function directDelivery(messages: SharedMessage[], viewer: string, recipient: string, cursor: number): RosterEntry["delivery"] {
+  if (viewer === recipient) return;
+  const post = messages.findLast(m => m.authorId === viewer && m.recipients?.includes(recipient) && !m.to.includes("all"));
+  if (!post) return;
+  const reply = messages.findLast(m => m.id > post.id && m.authorId === recipient && m.re === post.id && !m.action);
+  return { id: post.id, cursorPassed: cursor >= post.id, reply: reply?.id };
 }
 
 function when(at: string): string {

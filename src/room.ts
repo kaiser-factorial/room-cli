@@ -28,7 +28,7 @@ import {
   revParse,
   topLevel,
 } from "./git.js";
-import { actionMessage, HOST, rosterLine, statusText, type Person, type SharedMessage } from "./coordination/model.js";
+import { actionMessage, directDelivery, HOST, rosterLine, statusText, type Person, type SharedMessage } from "./coordination/model.js";
 import { annotated, continuation, historyPage, receipt, render, type HistoryOptions } from "./coordination/history.js";
 import { managedRosterEntry, managedSeat, pendingFor, pinDetails, reminders, sharedEntries, sharedEntry } from "./coordination/managed.js";
 import { addressedWake, checkIn, directedPlan, replyAudience, untaggedAudience, type WakeMode } from "./coordination/wake.js";
@@ -653,7 +653,7 @@ export class Room {
       id: this.id,
       transcript: this.transcript,
       seats: () => this.seatNames.map(managedSeat),
-      roster: () => this.roster(sharedEntries(this.transcript.entries)),
+      roster: viewer => this.roster(sharedEntries(this.transcript.entries), viewer),
       pins: () => this.pinDetails(),
       append: m => {
         if (m.from === "room") {
@@ -2128,7 +2128,11 @@ export class Room {
     return re === undefined ? "Posted." : `Posted (#${entry.id}, re #${re}).`;
   }
 
-  private roster(messages: SharedMessage[]) {
+  pickerRoster() {
+    return this.hub?.pickerRoster() ?? this.roster(sharedEntries(this.transcript.entries), HOST);
+  }
+
+  private roster(messages: SharedMessage[], viewer?: string) {
     const queued = this.queued;
     return this.seatNames.map((s) => {
       const state = this.background.has(s)
@@ -2141,6 +2145,7 @@ export class Room {
               ? `queued (${queued.indexOf(s) + 1})`
               : "idle";
       const row = managedRosterEntry(messages, s, this.cursor(s), state + (this.muted.has(s) ? ", muted" : ""), this.roleOf(s));
+      if (viewer) row.delivery = directDelivery(messages, viewer, managedSeat(s).id, this.cursor(s));
       row.wake = {
         adapter: this.configOf(s).adapter,
         state: this.wakesPaused ? "paused" : this.benched.has(s) ? "benched" : this.background.has(s) ? "background" : "ready",

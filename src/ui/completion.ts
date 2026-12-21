@@ -1,15 +1,26 @@
+import { mentionsIn } from "@kaiser-factorial/room-protocol";
 import { COORDINATION_COMMANDS, SLASH_COMMANDS, type SlashCommand } from "../commands.js";
 import { nameColour } from "./names.js";
 
 export type PromptMode = "native" | "host" | "attach" | "join";
-export interface InputMember { name: string; colour?: number; joined?: boolean; benched?: boolean; human?: boolean }
-export interface Choice extends SlashCommand { colour?: number }
+export interface InputMember {
+  name: string;
+  colour?: number;
+  joined?: boolean;
+  benched?: boolean;
+  human?: boolean;
+  offline?: boolean;
+  deliveryId?: number;
+  status?: { description: string; tone: number };
+}
+export interface Choice extends SlashCommand { colour?: number; tone?: number }
 export interface Completion {
   start: number;
   end: number;
   prefix: string;
   choices: Choice[];
   exact: boolean;
+  notice?: string;
 }
 
 const post = { name: "/post", args: "TEXT", description: "Send literal text, including an initial slash" };
@@ -76,6 +87,7 @@ export function completionAt(value: string, cursor: number, mode: PromptMode, me
     return { ...token, choices, exact: !!exact };
   }
   const choices: Choice[] = [];
+  const offline: string[] = [];
   const seen = new Set(["room", "all"]);
   const single = /^\s*\/(?:wake|assign)\s+$/i.test(value.slice(0, start));
   for (const member of members) {
@@ -83,14 +95,38 @@ export function completionAt(value: string, cursor: number, mode: PromptMode, me
     if (!/^[\w.-]+$/.test(member.name) || seen.has(key)) continue;
     seen.add(key);
     if (!key.startsWith(prefix.slice(1).toLowerCase())) continue;
-    const description = member.human ? "human" : member.benched ? "benched" : member.joined ? "joined" : "native";
-    choices.push({ name: "@" + member.name, colour: member.colour ?? nameColour(key), description });
+    if (member.offline) {
+      offline.push("@" + member.name);
+      continue;
+    }
+    const description = member.status?.description ?? (member.human ? "human" : member.benched ? "benched" : member.joined ? "joined" : "native");
+    choices.push({ name: "@" + member.name, colour: member.colour ?? nameColour(key), description, tone: member.status?.tone });
   }
-  if (!single && "@all".startsWith(prefix.toLowerCase()))
-    choices.push({ name: "@all", colour: nameColour("all"), description: "everyone" });
+  // Never turn a partial offline name (e.g. @Al) into a broadcast.
+  if (!single && "@all".startsWith(prefix.toLowerCase()) && (!offline.length || prefix.length === 1 || prefix.length === 4))
+    choices.push({ name: "@all", colour: nameColour("all"), description: "everyone · no joined wakes" });
   const exact = choices.find(c => c.name.toLowerCase() === typed.toLowerCase());
   if (exact) choices.unshift(...choices.splice(choices.indexOf(exact), 1));
-  return { ...token, choices, exact: !!exact };
+  const notice = offline.length ? "Offline · reconnect to mention " + offline.join(", ") : undefined;
+  return { ...token, choices, exact: !!exact, notice };
+}
+
+export function needsRoster(value: string, cursor: number): boolean {
+  return value.includes("@") && (!!tokenAt(value, cursor)?.prefix.startsWith("@") || mentionsIn(value, []).length > 0);
+}
+
+/** Keep the status visible while writing the rest of the message. */
+export function mentionHints(value: string, members: InputMember[], receipt?: number): Choice[] {
+  if (!receipt && !value.includes("@")) return [];
+  const byName = new Map(members.map(m => [m.name.toLowerCase(), m]));
+  const names = receipt ? members.filter(m => m.deliveryId === receipt).map(m => m.name) : mentionsIn(value, [...byName.keys()]);
+  const tags = new Set(names.map(n => n.toLowerCase()));
+  const hints: Choice[] = [];
+  for (const key of tags) {
+    const member = byName.get(key);
+    if (member?.status) hints.push({ name: "@" + member.name, colour: member.colour ?? nameColour(key), ...member.status });
+  }
+  return hints.slice(0, 2);
 }
 
 export function insertChoice(value: string, match: Completion, choice: Choice) {

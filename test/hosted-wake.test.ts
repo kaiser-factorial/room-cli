@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WakeEvent } from "@kaiser-factorial/room-protocol";
 import { callHub } from "../src/hub/client.js";
 import { Hub } from "../src/hub/hub.js";
+import { remoteRoster } from "../src/hub/draft.js";
+import { pickerMembers } from "../src/ui/delivery.js";
 import { runLocalWake } from "../src/hub/local-wake.js";
 import { JoinServer } from "../src/hub/join.js";
 import { bindWake, codexQueue, type ChannelNotification } from "../src/hub/wake-adapters.js";
@@ -52,6 +54,55 @@ async function lab() {
 }
 
 describe("hosted wake protocol", () => {
+  it("shows authenticated sender-specific receipts without reading, touching presence, claiming or leaking the sender list", async () => {
+    const { hub, claim } = await lab();
+    const sender = hub.join("Peer");
+    const a = hub.join("A", { wake: { ...wake, from: ["Peer"] } });
+    const hostPost = hub.post("Tester", "@A for host");
+    const post = hub.postAs(sender.token, "@A check");
+    const lookup = async () => (await remoteRoster(hub.info!, sender.name, sender.token)).find(m => m.name === "A")!.status!.description;
+    const host = () => pickerMembers(hub.pickerRoster()).find(m => m.name === "A")!.status!.description;
+    expect(host()).toContain(`no wake from you · #${hostPost.id} unread`);
+    const before = hub.who();
+    await delay(10);
+    expect(await lookup()).toContain(`registered · #${post.id} unread`);
+    expect(hub.who()).toEqual(before);
+    const raw = await callHub(hub.info!, "who", { token: sender.token, picker: true });
+    expect(JSON.stringify(raw)).not.toMatch(/"allowed"|authorId|recipients|for host|@A check/);
+    await expect(remoteRoster(hub.info!, sender.name, "bogus")).rejects.toThrow();
+    expect((await claim(a.token))?.id).toBe(post.id);
+    expect(await lookup()).toContain("wake claimed");
+    await callHub(hub.info!, "wake/receipt", { token: a.token, id: post.id, outcome: "queued" });
+    expect(await lookup()).toContain(`#${post.id} unread · wake queued`);
+    expect(host()).not.toContain("queued");
+    hub.read(a.token);
+    hub.postAs(sender.token, "@all announcement");
+    hub.postAs(a.token, "unrelated");
+    hub.post("Tester", "someone else's reply", post.id);
+    expect(await lookup()).toContain(`#${post.id} read · wake queued`);
+    expect(await lookup()).not.toContain("reply");
+    const answer = hub.postAs(a.token, "answer", post.id);
+    expect(await lookup()).toContain(`reply #${answer.id}`);
+    hub.pauseWakes(true);
+    expect(await lookup()).toContain("wakes paused");
+  });
+
+  it("keeps durable offline receipts separate from a new occupant of the same display name", async () => {
+    const { hub } = await lab();
+    const seat = { durable: true, credential: "a".repeat(64) };
+    const old = hub.join("A", seat);
+    const post = hub.post("Tester", "@A hello");
+    hub.leave(old.token);
+    expect(pickerMembers(hub.pickerRoster())).toMatchObject([{ offline: true, deliveryId: post.id }]);
+    const fresh = hub.join("a");
+    const rows = pickerMembers(hub.pickerRoster());
+    expect(rows).toHaveLength(1);
+    expect(rows[0].deliveryId).toBeUndefined();
+    hub.leave(fresh.token);
+    hub.join("A", seat);
+    expect(pickerMembers(hub.pickerRoster())[0].deliveryId).toBe(post.id);
+  });
+
   it("requires local opt-in, binds Codex to a UUID, and never takes a target from an MCP tool argument alone", async () => {
     const { hub, agent } = await lab();
     const a = agent({ ROOM_WAKE_ADAPTER: "" });

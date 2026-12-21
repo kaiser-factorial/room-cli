@@ -1,7 +1,8 @@
 import { createInterface, emitKeypressEvents, type Interface, type Key } from "node:readline";
 import { PassThrough } from "node:stream";
-import { completionAt, insertChoice, isCommand, pageOf, tokenAt, type InputMember, type PromptMode } from "./completion.js";
+import { completionAt, insertChoice, isCommand, mentionHints, needsRoster, pageOf, tokenAt, type InputMember, type PromptMode } from "./completion.js";
 import { TerminalNames } from "./names.js";
+import { directId, receiptDuration, type PostRef } from "./delivery.js";
 import { sanitizeForTerminal } from "./terminal.js";
 
 type Roster = () => InputMember[] | Promise<InputMember[]>;
@@ -31,8 +32,12 @@ export class DraftPrompt {
   private dismissed = false;
   private selected = 0;
   private members: InputMember[] = [];
+  private snapshot?: string;
   private poll?: NodeJS.Timeout;
+  private receipt?: number;
+  private expiry?: NodeJS.Timeout;
   private fetching = false;
+  private unavailable = false;
   private closed = false;
   private padded = false;
 
@@ -64,6 +69,7 @@ export class DraftPrompt {
     this.rl.on("line", () => this.suspend());
     this.rl.once("close", () => {
       this.suspend();
+      this.clearReceipt();
       this.closed = true;
       input.off("keypress", keypress);
       input.off("end", end);
@@ -80,6 +86,24 @@ export class DraftPrompt {
     this.rl.prompt(true);
     this.checkRoster();
     this.paint();
+  }
+
+  posted(post: PostRef): void {
+    if (!this.interactive || this.closed) return;
+    this.clearReceipt();
+    this.receipt = directId(post);
+    if (!this.receipt) return;
+    this.expiry = setTimeout(() => {
+      this.clearReceipt();
+      this.checkRoster();
+      this.paint();
+    }, receiptDuration);
+    this.checkRoster();
+  }
+
+  private clearReceipt() {
+    clearTimeout(this.expiry);
+    this.receipt = undefined;
   }
 
   suspend(): void {
@@ -105,10 +129,12 @@ export class DraftPrompt {
     clearInterval(this.poll);
     this.poll = undefined;
     this.members = [];
+    this.snapshot = undefined;
+    this.unavailable = false;
   }
 
   private checkRoster() {
-    if (!this.active || !tokenAt(this.rl.line, this.rl.cursor)?.prefix.startsWith("@")) return this.stopPolling();
+    if (!this.active || this.dismissed || (!this.receipt && !needsRoster(this.rl.line, this.rl.cursor))) return this.stopPolling();
     if (!this.poll) {
       this.poll = setInterval(this.refresh, 1000);
       this.refresh();
@@ -124,7 +150,7 @@ export class DraftPrompt {
     }
     this.fetching = true;
     const current = this.poll;
-    void result.catch(() => []).then(members => {
+    void result.catch(() => undefined).then(members => {
       this.fetching = false;
       if (!this.closed && this.poll) {
         if (this.poll !== current) this.refresh();
@@ -133,23 +159,29 @@ export class DraftPrompt {
     });
   };
 
-  private update(members: InputMember[]) {
-    if (JSON.stringify(this.members) === JSON.stringify(members)) return;
-    this.members = members;
-    for (const m of members) this.names.add(m.name, m.colour);
-    this.selected = 0;
+  private update(members?: InputMember[]) {
+    const snapshot = JSON.stringify(members ?? null);
+    if (this.snapshot === snapshot) return;
+    const selected = this.members.length ? this.match()?.choices[this.selected]?.name : undefined;
+    this.snapshot = snapshot;
+    this.unavailable = !members;
+    this.members = members ?? [];
+    for (const m of this.members) this.names.add(m.name, m.colour);
+    this.selected = Math.max(0, this.match()?.choices.findIndex(c => c.name === selected) ?? 0);
     this.paint();
   }
 
   private match() {
     if (this.dismissed) return;
     const match = completionAt(this.rl.line, this.rl.cursor, this.mode, this.members);
-    if (match?.choices.length && !(this.fetching && !this.members.length && match.prefix.startsWith("@"))) return match;
+    if (match?.prefix.startsWith("@") && (this.unavailable || !this.snapshot)) return;
+    return match;
   }
 
   private handle(text: string | undefined, key: Key) {
     const rl = this.rl;
     if (!this.active) return rl.write(text, key);
+    this.clearReceipt();
     const enter = key.name === "return" || key.name === "enter";
     const match = enter || key.name === "up" || key.name === "down" || key.name === "tab" ? this.match() : undefined;
     // Node reports a standalone Esc with meta=true.
@@ -158,7 +190,7 @@ export class DraftPrompt {
       this.stopPolling();
       return this.paint();
     }
-    if (match && !key.ctrl && !key.meta) {
+    if (match?.choices.length && !key.ctrl && !key.meta) {
       const n = match.choices.length;
       if (key.name === "up" || key.name === "down") {
         this.selected = (this.selected + (key.name === "up" ? -1 : 1) + n) % n;
@@ -171,11 +203,14 @@ export class DraftPrompt {
         Object.assign(rl, { line: result.value, cursor: result.cursor });
         rl.prompt(true);
         this.selected = 0;
-        this.stopPolling();
+        this.checkRoster();
         return this.paint();
       }
     }
-    if (key.name === "tab") return;
+    if (key.name === "tab") {
+      this.checkRoster();
+      return this.paint();
+    }
     if (enter || (key.ctrl && ["c", "d"].includes(key.name ?? ""))) {
       this.dismissed = true;
       this.paint();
@@ -206,23 +241,26 @@ export class DraftPrompt {
     const end = rl.getCursorPos();
     Object.assign(rl, { cursor });
     const width = (this.io.stdout.columns || 80) - 1;
-    const size = Math.min(6, (this.io.stdout.rows || 24) - end.rows - 4);
     const rows: string[] = [];
     const match = this.match();
-    if (match && size > 0 && width >= 10) {
-      const page = pageOf(match, this.selected, size);
+    const notice = this.unavailable && !match && !this.dismissed ? "Roster unavailable · retrying" : match?.notice;
+    const size = Math.min(6, (this.io.stdout.rows || 24) - end.rows - 4 - (notice ? 1 : 0));
+    if (size > 0 && width >= 10 && !this.dismissed) {
+      const page = match?.choices.length ? pageOf(match, this.selected, size) : undefined;
+      const items = page?.rows ?? (match ? [] : mentionHints(rl.line, this.members, this.receipt).slice(0, size));
       const clip = (text: string, n: number) => text.length <= n ? text : text.slice(0, Math.max(0, n - 1)) + "…";
       const styled = (s: string, code: string) => this.names.enabled ? `\x1b[${code}m${s}\x1b[0m` : s;
-      rows.push(styled(clip(page.title, width), "2"));
-      for (const [i, choice] of page.rows.entries()) {
-        const focus = page.from + i === this.selected;
+      if (page) rows.push(styled(clip(page.title, width), "2"));
+      for (const [i, choice] of items.entries()) {
+        const focus = page && page.from + i === this.selected;
         const label = clip(choice.name, width - 2);
-        const detail = (choice.args ? " " + choice.args : "") + "  " + choice.description;
+        const detail = (choice.args ? " " + choice.args : "") + (choice.tone ? "  ● " : "  ") + choice.description;
         const rest = width - label.length - 2;
         const colour = choice.colour === undefined ? "33" : "38;5;" + choice.colour;
         rows.push((focus ? "› " : "  ") + styled(label, (focus ? "7;" : "") + "1;" + colour) +
-          (rest > 0 ? styled(clip(detail, rest), "2") : ""));
+          (rest > 0 ? styled(clip(detail, rest), choice.tone ? "38;5;" + choice.tone : "2") : ""));
       }
+      if (notice) rows.push(styled(clip(notice, width), "33"));
     }
     const draft = rl.getPrompt() + styledDraft(rl.line, cursor, this.mode, this.names);
     // Move back by relative rows (saving the cursor fails if the menu

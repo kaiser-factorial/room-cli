@@ -18,7 +18,7 @@ import { configDir } from "../settings.js";
 import { claimWake, finishWake, pendingWake, subscribe, type Subscription, type WakeLog } from "./wake.js";
 import type { WakeEvent } from "@kaiser-factorial/room-protocol";
 
-import { HOST, actionMessage, activeHolds, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "../coordination/model.js";
+import { HOST, actionMessage, activeHolds, directDelivery, statusText, storedMessage, type Person, type RosterEntry, type SharedMessage as HubMessage } from "../coordination/model.js";
 import { replyAudience } from "../coordination/wake.js";
 import { hostedEntry, pinDetails, sharedEntry } from "../coordination/managed.js";
 import { Transcript, type Entry } from "../transcript.js";
@@ -118,7 +118,7 @@ export interface NativeSource {
   id: string;
   transcript: Transcript;
   seats(): Person[];
-  roster(): RosterEntry[];
+  roster(viewer?: string): RosterEntry[];
   pins(): HubPin[];
   append(message: HubMessage): Entry;
 }
@@ -394,15 +394,21 @@ export class Hub {
     };
   }
 
-  who(includeOffline = false): RosterEntry[] {
+  pickerRoster(token?: string): RosterEntry[] {
+    return this.who(true, token ? this.member(token, false).id : HOST);
+  }
+
+  who(includeOffline = false, viewer?: string): RosterEntry[] {
     const roster = (m: Member, token?: string): RosterEntry => {
       const { unread, addressed } = this.counts(m);
       const ack = this.messages.findLast(x => x.authorId === m.id && x.action?.kind === "ack");
       const lastAck = ack && { id: ack.id, revision: this.messages.find(x => x.id === ack.re)?.action?.revision };
       return { name: m.name, harness: m.harness, unread, addressed, waiting: !!token && this.activeWaiters.has(token),
         disconnected: !token, contact: m.contact, lastPost: m.lastPost, role: m.role, lastAck,
+        delivery: viewer ? directDelivery(this.messages, viewer, m.id, m.cursor) : undefined,
         wake: token && m.subscription ? {
           adapter: m.subscription.adapter,
+          acceptsSender: viewer ? !m.subscription.allowed || m.subscription.allowed.includes(viewer) : undefined,
           state: this.wakesPaused ? "paused" : this.watching.has(token) ? "listening" : "registered",
           last: m.wakeLog && { id: m.wakeLog.id, outcome: m.wakeLog.outcome, read: m.cursor >= m.wakeLog.id },
         } : undefined };
@@ -411,7 +417,7 @@ export class Hub {
     if (includeOffline) for (const m of this.seats.values()) {
       if (m.durable && ![...this.members.values()].includes(m)) out.push(roster(m));
     }
-    return this.native ? [...this.native.roster(), ...out] : out;
+    return this.native ? [...this.native.roster(viewer), ...out] : out;
   }
 
   join(as: string, o: { harness?: string; role?: string; history?: number; credential?: string; takeover?: boolean; durable?: boolean; after?: number; lease?: string; wake?: unknown } = {}): JoinReply {
@@ -869,7 +875,7 @@ export class Hub {
     try {
       if (typeof body.op === "string" && body.op.startsWith("wake/") && !this.members.has(token))
         return send(res, 409, { error: "Wake connection retired. You are not in this room.", retired: true });
-      if (token && ["who", "pins", "history", "status"].includes(String(body.op))) this.member(token);
+      if (token && ["pins", "history", "status"].includes(String(body.op))) this.member(token);
       if (body.confirmDraft === true && (body.op === "post" || body.op === "coordinate") && this.peek(token).unread)
         throw new Error("New posts arrived before confirmation. Read /inbox first. Nothing sent.");
       switch (body.op) {
@@ -922,6 +928,8 @@ export class Hub {
             body.addressed === true, body.re === undefined ? undefined : replyId(body.re), abort.signal));
         }
         case "who":
+          if (token && body.picker === true) return send(res, 200, { human: this.human, members: this.pickerRoster(token) });
+          if (token) this.member(token);
           return send(res, 200, { human: this.human, members: this.who(body.offline === true) });
         case "history":
           return send(res, 200, this.history({ thread: body.thread === undefined ? undefined : replyId(body.thread), before: body.before === undefined ? undefined : Number(body.before), after: body.after === undefined ? undefined : Number(body.after), limit: body.limit === undefined ? undefined : Number(body.limit) }));

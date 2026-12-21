@@ -1,7 +1,8 @@
 import { Box, Text, useInput, usePaste } from "ink";
-import { useRef, useState } from "react";
-import { completionAt, insertChoice, isCommand, pageOf, tokenAt, type InputMember } from "../completion.js";
+import { useEffect, useRef, useState } from "react";
+import { completionAt, insertChoice, isCommand, mentionHints, needsRoster, pageOf, tokenAt, type InputMember } from "../completion.js";
 import { nameColour } from "../names.js";
+import { directId, receiptDuration, type PostRef } from "../delivery.js";
 import { sanitizeForTerminal } from "../terminal.js";
 
 export type { InputMember } from "../completion.js";
@@ -63,7 +64,12 @@ export function InputText({ value, members, cursor }: { value: string; members: 
   );
 }
 
-export function RoomInput({ value, onChange, onSubmit, members, human }: {
+export interface DeliveryProps {
+  roster?: () => InputMember[];
+  watchPosts?: (show: (post: PostRef) => void) => () => void;
+}
+
+export function RoomInput({ value, onChange, onSubmit, members: chips, roster, watchPosts, human }: DeliveryProps & {
   value: string;
   onChange: (value: string) => void;
   onSubmit: (value: string) => void;
@@ -72,20 +78,38 @@ export function RoomInput({ value, onChange, onSubmit, members, human }: {
 }) {
   // Ink can deliver several key events from one read before React renders.
   // Keep the in-progress edit synchronous so Down, Tab and text compose.
-  const [state, setState] = useState({ value, at: value.length, selected: 0, dismissed: false });
+  const [state, setState] = useState({ value, at: value.length, selected: "", dismissed: false });
+  const [live, setLive] = useState<InputMember[]>();
+  const [receipt, setReceipt] = useState<number>();
+  useEffect(() => watchPosts?.(post => setReceipt(directId(post))), [watchPosts]);
+  useEffect(() => {
+    if (!receipt) return;
+    const timer = setTimeout(() => setReceipt(undefined), receiptDuration);
+    return () => clearTimeout(timer);
+  }, [receipt]);
+  const showStatus = !state.dismissed && (!!receipt || needsRoster(state.value, state.at));
+  useEffect(() => {
+    if (!roster || !showStatus) { setLive(undefined); return; }
+    const refresh = () => setLive(roster());
+    refresh();
+    const timer = setInterval(refresh, 1000);
+    return () => clearInterval(timer);
+  }, [roster, showStatus]);
+  const members = live ?? chips;
   const latest = useRef(state);
   const update = (next: typeof state) => {
+    setReceipt(undefined);
     latest.current = next;
     setState(next);
   };
   const edit = (value: string, at: number) => {
-    update({ value, at, selected: 0, dismissed: false });
+    update({ value, at, selected: "", dismissed: false });
     onChange(value);
   };
   const menu = ({ value, at, selected, dismissed }: typeof state) => {
     const match = dismissed ? undefined : completionAt(value, at, "native", members);
     const count = match?.choices.length ?? 0;
-    return { match, count, picked: Math.min(selected, Math.max(0, count - 1)) };
+    return { match, count, picked: Math.max(0, match?.choices.findIndex(c => c.name === selected) ?? 0) };
   };
   const complete = () => {
     const { match, count, picked } = menu(latest.current);
@@ -103,7 +127,7 @@ export function RoomInput({ value, onChange, onSubmit, members, human }: {
   useInput((input, key) => {
     const { value, at } = latest.current;
     const { match, count, picked } = menu(latest.current);
-    const move = (at: number) => update({ value, at, selected: 0, dismissed: false });
+    const move = (at: number) => update({ value, at, selected: "", dismissed: false });
     const boundaries = [...segmenter.segment(value)].map((s) => s.index).concat(value.length);
     const previous = boundaries.findLast((n) => n < at) ?? 0;
     const next = boundaries.find((n) => n > at) ?? value.length;
@@ -121,7 +145,10 @@ export function RoomInput({ value, onChange, onSubmit, members, human }: {
     if (key.escape) { update({ ...latest.current, dismissed: true }); return; }
     if (key.meta || key.super || key.pageUp || key.pageDown) return;
     if (key.upArrow || key.downArrow) {
-      if (count) update({ ...latest.current, selected: (picked + (key.upArrow ? -1 : 1) + count) % count });
+      if (match && count) {
+        const next = (picked + (key.upArrow ? -1 : 1) + count) % count;
+        update({ ...latest.current, selected: match.choices[next].name });
+      }
       return;
     }
     if (key.tab) { complete(); return; }
@@ -145,16 +172,19 @@ export function RoomInput({ value, onChange, onSubmit, members, human }: {
   });
   const { match, count, picked } = menu(state);
   const page = match && count ? pageOf(match, picked) : undefined;
+  const rows = page?.rows ?? (!match && showStatus ? mentionHints(value, members, receipt) : []);
   return (
     <Box flexDirection="column">
-      {page && (
+      {(rows.length > 0 || match?.notice) && (
         <Box flexDirection="column" marginTop={1}>
-          <Text dimColor wrap="truncate-end">{page.title}</Text>
-          {page.rows.map((c, i) => (
-            <Text key={c.name} inverse={page.from + i === picked} wrap="truncate-end">
-              {page.from + i === picked ? "› " : "  "}<Text bold color={c.colour === undefined ? "yellow" : `ansi256(${c.colour})`}>{c.name}</Text>{c.args ? ` ${c.args}` : ""}<Text dimColor>{`  ${c.description}`}</Text>
+          {page && <Text dimColor wrap="truncate-end">{page.title}</Text>}
+          {rows.map((c, i) => (
+            <Text key={c.name} inverse={page && page.from + i === picked} wrap="truncate-end">
+              {page && page.from + i === picked ? "› " : "  "}<Text bold color={c.colour === undefined ? "yellow" : `ansi256(${c.colour})`}>{c.name}</Text>{c.args ? ` ${c.args}` : ""}
+              {c.tone ? <Text color={`ansi256(${c.tone})`}>{`  ● ${c.description}`}</Text> : <Text dimColor>{`  ${c.description}`}</Text>}
             </Text>
           ))}
+          {match?.notice && <Text color="yellow" wrap="truncate-end">{match.notice}</Text>}
         </Box>
       )}
       <Box><Text bold>{`${human}> `}</Text><InputText value={value} members={members} cursor={state.at} /></Box>

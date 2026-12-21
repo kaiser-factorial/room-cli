@@ -9,7 +9,7 @@ import { useEffect, useState } from "react";
 import { THOUGHT_BRIEF, type Block, type Part, type ThoughtMode, type TuiStore } from "./store.js";
 import { nameColour, TerminalNames } from "../names.js";
 import { renderMarkdown } from "../markdown.js";
-import { InputText, RoomInput } from "./input.js";
+import { InputText, RoomInput, type DeliveryProps } from "./input.js";
 import { SkillPicker } from "./skill-picker.js";
 import { ThoughtView } from "./thoughts.js";
 import { parseSkillArguments } from "../../skill-commands.js";
@@ -24,7 +24,7 @@ export interface SeatChip {
   background: boolean;
 }
 
-export interface AppProps {
+export interface AppProps extends DeliveryProps {
   store: TuiStore;
   human: string;
   room: string;
@@ -183,7 +183,7 @@ function QuestionBar({ store, chips }: { store: TuiStore; chips: SeatChip[] }) {
   );
 }
 
-export function App({ store, human, room, seats, flags, onSubmit, skills, liveLines = 14 }: AppProps) {
+export function App({ store, human, room, seats, roster, watchPosts, flags, onSubmit, skills, liveLines = 14 }: AppProps) {
   const [, setTick] = useState(0);
   const [value, setValue] = useState("");
   const [expanded, setExpanded] = useState(false);
@@ -231,6 +231,8 @@ export function App({ store, human, room, seats, flags, onSubmit, skills, liveLi
             onChange={setValue}
             onSubmit={submit}
             members={chips}
+            roster={roster}
+            watchPosts={watchPosts}
             human={human}
           />
           <Text dimColor>{`@ people · / commands · Ctrl+E ${expanded ? "collapse" : "expand"} thinking`}</Text>

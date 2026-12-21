@@ -133,6 +133,39 @@ describe("TUI app", () => {
     ui.unmount();
   });
 
+  it("shows a live roster, completed mention and confirmed delivery in Ink without changing submitted text", async () => {
+    const got: string[] = [];
+    let posted!: (post: { id: number; to: string[] }) => void;
+    let id = 8;
+    const roster = () => [
+      { name: "claude", deliveryId: id, status: { description: "#" + id + " read · wake queued", tone: 77 } },
+      { name: "Casey", offline: true },
+    ];
+    const ui = render(<App store={new TuiStore()} human="Corina" room="r" seats={chips} flags={() => []} roster={roster}
+      watchPosts={show => { posted = show; return () => {}; }} onSubmit={text => got.push(text)} />);
+    try {
+      await tick();
+      ui.stdin.write("@");
+      await tick();
+      expect(strip(ui.lastFrame())).toContain("› @claude  ● #8 read · wake queued");
+      expect(strip(ui.lastFrame())).toContain("reconnect to mention @Casey");
+      ui.stdin.write("\tgo");
+      await tick();
+      expect(strip(ui.lastFrame())).toContain("@claude  ● #8 read");
+      ui.stdin.write("\r");
+      await tick();
+      expect(got).toEqual(["@claude go"]);
+      expect(strip(ui.lastFrame())).not.toContain("#8");
+      id = 9;
+      posted({ id, to: ["claude"] });
+      await tick();
+      expect(strip(ui.lastFrame())).toContain("@claude  ● #9 read");
+      ui.stdin.write("a");
+      await tick();
+      expect(strip(ui.lastFrame())).not.toContain("#9");
+    } finally { ui.unmount(); }
+  });
+
   it("sends typed lines on Enter", async () => {
     const got: string[] = [];
     const ui = render(<App store={new TuiStore()} human="Corina" room="r" seats={chips} flags={() => []} onSubmit={(t) => got.push(t)} />);

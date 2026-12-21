@@ -86,6 +86,7 @@ export interface JoinDeps {
   /** Called when the tool list changes (join ↔ leave) so the MCP client can re-fetch. */
   notify?: () => void;
   channel?: (message: ChannelNotification) => void;
+  posted?: (message: HubMessage) => void;
 }
 
 export class JoinServer {
@@ -325,6 +326,7 @@ export class JoinServer {
     const token = this.need().token;
     const body = tool === "post" ? { text: String(args.text ?? ""), re: args.re } : args;
     const m = await callHub<HubMessage>(this.hub!, tool, { ...body, token, confirmDraft });
+    this.deps.posted?.(m);
     return receipt(m) + await this.footer();
   }
 

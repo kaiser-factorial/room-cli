@@ -10,6 +10,7 @@ import type { HumanChoice } from "../../permissions.js";
 import type { Room, RoomUI } from "../../room.js";
 import type { PermissionRequestView, SeatEvent } from "../../seat/types.js";
 import { seatColour } from "../colours.js";
+import { onHumanPost, pickerMembers } from "../delivery.js";
 import { HELP } from "../repl.js";
 import { App, Interrupts } from "./app.js";
 import type { ThoughtMode, TuiStore } from "./store.js";
@@ -127,6 +128,8 @@ export async function runTui(room: Room, store: TuiStore, ready: Promise<void>):
         store={store}
         human={human}
         room={`room ${room.opts.name}`}
+        roster={() => pickerMembers(room.pickerRoster(), room.opts.seats)}
+        watchPosts={show => onHumanPost(room.transcript, show)}
         seats={() => [
           ...room.opts.seats.map((s) => ({
             name: s.name,

@@ -8,7 +8,7 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { DraftPrompt } from "../src/ui/draft.js";
-import { seatColour } from "../src/ui/colours.js";
+import { onHumanPost, pickerMembers } from "../src/ui/delivery.js";
 import readline from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
@@ -316,10 +316,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     }
     return;
   }
-  const draft: DraftPrompt = new DraftPrompt("native", new TerminalNames(), () => [
-    ...seats.map(s => ({ name: s.name, colour: seatColour(s), benched: room.benched.has(s.name) })),
-    ...room.joinedNames.map(name => ({ name, joined: true })),
-  ]);
+  const draft: DraftPrompt = new DraftPrompt("native", new TerminalNames(), () => pickerMembers(room.pickerRoster(), seats));
   const { rl } = draft;
   const lines = new LineSource(rl, process.stdout, draft);
   const ui = new ReplUI(lines);
@@ -333,7 +330,9 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     await room.start();
     started = true;
     remember(room);
-    await runRepl(room, lines, ui);
+    const unsubscribe = onHumanPost(room.transcript, post => draft.posted(post));
+    try { await runRepl(room, lines, ui); }
+    finally { unsubscribe(); }
   } finally {
     rl.close();
     await room.stop();
