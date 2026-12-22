@@ -40,9 +40,10 @@ import { BACKGROUND, buildPreamble, LAND, PASS, roleList, rolePrompt } from "./p
 import { humanTags, parseAddress } from "./scheduler.js";
 import { describeError, withTimeout } from "./seat/acp.js";
 import { createSeat } from "./seat/index.js";
+import { CLAUDE_ACP, type ClaudeStartup } from "./seat/claude-startup.js";
 import { pickAskMode } from "./seat/modes.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent } from "./seat/types.js";
-import { neutralizeLabels, renderDelta, Transcript, type Entry } from "./transcript.js";
+import { historyExcerpt, neutralizeLabels, renderDelta, Transcript, type Entry } from "./transcript.js";
 import { Activity } from "./activity.js";
 import { replyId, resolveReply, type WakeEvent } from "@kaiser-factorial/room-protocol";
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
@@ -115,6 +116,7 @@ export interface RoomOptions {
   skillLibrary?: SkillLibrary;
   /** MCP servers from the harnesses' configs to hand to every seat (not back to the harness that has it). */
   shareMcp?: McpServerEntry[];
+  claudeStartup?: ClaudeStartup;
   /** Ignored paths a desk links from the main checkout (globs by name). Default: DEFAULT_DESK_LINKS; [] for none. */
   deskLinks?: string[];
   /** For a new room: the landing check (see RoomState.landCheck). */
@@ -278,6 +280,8 @@ export class Room {
   private wakesPaused = false;
   private readonly parked: Thread[] = [];
   private readonly lastWake = new Map<string, { id: number; outcome: string }>();
+  /** A resumed harness needs a short orientation once, even with an unchanged preamble. */
+  private readonly prompted = new Set<string>();
   /** Seats whose turn is being set up (git work before the prompt), so nothing else starts them. */
   private readonly starting = new Set<string>();
   /** The room's MCP server, when seats get its tools. */
@@ -695,12 +699,15 @@ export class Room {
           : seatConfig;
         const cwd = this.seatCwd(config.name);
         const notice = (text: string) => ui.status(`${this.label(config.name)} ${text}`);
-        const seat = this.opts.makeSeat ? this.opts.makeSeat(config, decide, notice) : createSeat(config, decide, notice);
+        const seat = this.opts.makeSeat ? this.opts.makeSeat(config, decide, notice) : createSeat(config, decide, notice, this.opts.claudeStartup);
         this.seats.set(config.name, seat);
         const info = await seat.start();
         if (this.mcp && seat.useMcp) {
           const mine = harnessOf(config.command);
-          seat.useMcp(this.mcp.endpoint(config.name), (this.opts.shareMcp ?? []).filter((e) => e.harness !== mine));
+          // With strict MCP config Claude won't load even its own servers.
+          // Explicitly pass the ones the human chose to share through Room.
+          const includeOwn = this.opts.claudeStartup?.roomMcpOnly && info.agentName === CLAUDE_ACP;
+          seat.useMcp(this.mcp.endpoint(config.name), (this.opts.shareMcp ?? []).filter(e => includeOwn || e.harness !== mine));
           this.withTools.add(config.name);
         }
         // A reopened room: reattach to the seat's saved session, or start fresh and replay.
@@ -1382,30 +1389,30 @@ export class Room {
     const config = this.configOf(name);
     const first = this.state.cursors[name] === undefined;
     let delta = this.transcript.since(this.state.cursors[name] ?? 0);
+    const request = requestId === undefined ? undefined :
+      delta.find(e => e.id === requestId && e.kind === "message" && e.authorId === HOST);
     let handoff = "";
     if (this.lease && first && this.freshSessions.has(name) && delta.length) {
       // Preserve both the initiating request and the specific handoff that
       // woke this seat, even if more posts arrived while delivery was paused.
-      const required = delta.filter(e => e.kind === "message" &&
-        (e.id === wake?.id || (e.id === requestId && e.from === this.opts.human)));
+      const required = delta.filter(e => e.kind === "message" && (e.id === wake?.id || e === request));
       const history = delta.filter(e => !required.includes(e));
       const recent: Entry[] = [];
-      let bytes = 0;
+      let chars = 0;
       for (const entry of [...history].reverse()) {
-        const trimmed = entry.text.length > 2000 ? { ...entry, text: entry.text.slice(0, 2000) + `… [entry #${entry.id} shortened; use show for full text]` } : entry;
-        const size = trimmed.text.length + 100;
-        if (recent.length >= 20 || (recent.length && bytes + size > 12_000)) break;
-        recent.unshift(trimmed);
-        bytes += size;
+        const excerpt = historyExcerpt(entry, this.withTools.has(name));
+        const size = excerpt.size + 100;
+        if (recent.length >= 20 || (recent.length && chars + size > 12_000)) break;
+        recent.unshift(excerpt.entry);
+        chars += size;
       }
+      const omitted = history.length - recent.length;
       delta = [...recent, ...required].sort((a, b) => a.id - b.id);
-      const firstId = delta[0]?.id ?? 0;
       const pins = this.listPins();
-      handoff = `[room]: This is the same conversation, now working in ${this.opts.cwd}. Prior project paths and commits are historical context, not files in this project. ` +
-        `This handoff includes ${delta.length} recent entries${firstId > 1 ? ` starting at #${firstId}; earlier entries are available through the room show tool` : ""}.\n` +
-        (pins.length ? `Human-pinned notes (the #id locates the original transcript entry):\n${pins.map((p) => `- #${p.id}: ${p.text}`).join("\n")}\n` : "No pinned notes; older transcript entries remain available through the room show tool.\n");
+      handoff = `[room]: Current project · ${this.opts.cwd}. Treat earlier project paths and commits as history.\n` +
+        (omitted ? `Handoff omits ${omitted} older entries. ${this.withTools.has(name) ? "Full history is available via show." : "The room retains the full history."}\n` : "") +
+        (pins.length ? `Human-pinned notes\n${pins.map((p) => `- #${p.id}: ${p.text}`).join("\n")}\n` : "");
     }
-    const rendered = renderDelta(delta, name, [this.opts.human, "room"], this.lease ? this.state.contextIds?.[name] : undefined, this.freshSessions.has(name), handoff ? true : wake?.id, this.transcript.entries);
     const instructions = buildPreamble({
       seat: config,
       seats: this.opts.seats,
@@ -1430,6 +1437,19 @@ export class Room {
       : had !== hash
         ? `[room]: The room's instructions have changed since your session began. They are now:\n\n${instructions}\n\n---\n\n`
         : "";
+    // Close a long startup transcript with trusted references, never a copy
+    // of participant text or an inferred task from a startup hook.
+    const orient = !!preamble || !this.prompted.has(name);
+    this.prompted.add(name);
+    const humanId = orient || wake ? request?.id : undefined;
+    const numbered = handoff || (humanId && wake && humanId !== wake.id) ? true : wake?.id ?? humanId;
+    const rendered = renderDelta(delta, name, [this.opts.human, "room"], this.lease ? this.state.contextIds?.[name] : undefined,
+      this.freshSessions.has(name), numbered, this.transcript.entries);
+    const focus = [
+      wake ? `this turn follows ${wake.reason === "direct" ? "direct post" : wake.reason} #${wake.id}.` : "",
+      humanId && humanId !== wake?.id ? `The human started this thread with #${humanId}.` : "",
+      orient ? `Reply as ${name} within ${this.opts.human}'s current limits.` : "",
+    ].filter(Boolean).join(" ");
     const note = !parallel
       ? ""
       : this.useDesks
@@ -1447,8 +1467,8 @@ export class Room {
       (cut ? `${cut}\n\n` : "") +
       reminders(sharedEntries(this.transcript.entries.filter(e => e.action)), name, delta) +
       (rendered || `[room]: Your turn. Reply ${PASS} if you have nothing to add.`) +
-      (wake ? `\n\n[room]: ${name}, this turn follows ${wake.reason === "direct" ? "direct post" : wake.reason} #${wake.id}.` : "") +
-      (desk ? `\n\n${desk}` : "")
+      (desk ? `\n\n${desk}` : "") +
+      (focus ? `\n\n[room]: ${wake ? name + ", " : ""}${focus}` : "")
     );
   }
 

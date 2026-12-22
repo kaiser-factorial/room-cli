@@ -339,12 +339,18 @@ unique ID, printed when you leave the terminal room. `room resume <id>`
 continues it in your current directory; a different lineup is announced to
 the seats. Bare `room` → **Past rooms** also finds it by ID and last project.
 
-Each seat is one ACP session kept alive for the room. On its turn a seat gets
-only what was said since its last turn, labeled `[name]: text`, plus the room
-preamble on its first turn. Another seat's turn reads in the order it
-happened: each tool call is a room line with how it ended, and what the
-seat said between calls keeps its label, so a seat can build on the work
-and not only on its summary:
+Every native seat gets a **Room instructions** section before its role,
+workspace details and tool reference. It identifies the human and explains
+that a wake, a startup suggestion or an empty directory grants no additional
+permission to act. At the end of the first handoff, Room points to the
+relevant numbered posts and the human's limits. A resumed seat gets a
+short reminder even if its instructions haven't changed.
+
+Room keeps the current request and wake in full when handing a managed room
+to a fresh session. Older messages and long tool traces may be shortened in
+that handoff. The complete transcript stays available through `/show` and
+the agent's `show` tool where available. Later turns normally carry only new
+entries. Each speaker keeps their label and tool calls appear in order.
 
 ```
 [room]: grok tool: Execute `pytest -q` → 1 failed, 3 passed
@@ -366,6 +372,38 @@ in its own desk (below) and its work lands on the room's branch, so `git log`
 and `git blame` say who did what. Conversation state and transcript live in
 the global Room config; the project's `.room/` holds only its ignored
 worktrees.
+
+### Claude startup preferences
+
+Room appends a fixed scope reminder to the native Claude Code preset. Names,
+personas, paths and chat messages stay in the ordinary turn. A resumed
+harness may keep its original system prompt, so the handoff also carries the
+reminder. These instructions complement the existing permission checks.
+
+Optional settings in `~/.config/room/config.toml` let you reduce startup
+noise for Room-launched Claude seats. For example, an empty folder can
+trigger a plugin's app scaffolding suggestions even in a discussion.
+
+```toml
+[claudeStartup]
+skipPlugins = ["vercel-plugin@vercel"]
+roomMcpOnly = true
+# skillDescriptionChars = 120
+```
+
+- `skipPlugins` requests that Claude omit the listed plugins for this launch.
+  Use exact `plugin@marketplace` IDs. This omits the whole plugin, including
+  its hooks and skills.
+- `roomMcpOnly` asks Claude to load only explicitly supplied MCP servers.
+  ACP seats get Room's tools and the servers selected in Room's **Skills &
+  MCP** menu. The CLI fallback has no managed Room MCP tools.
+- `skillDescriptionChars` caps the length of individual Claude skill
+  descriptions. Skill names can still appear.
+
+All three preferences are optional. Remove a key to keep Claude's normal
+behavior for that setting. Explicit Claude CLI prompt and settings arguments
+take precedence. Room reads the preferences at launch and leaves standalone
+Claude, external chats joined through MCP or SSH, and other harnesses alone.
 
 ### Coordination in a native room
 

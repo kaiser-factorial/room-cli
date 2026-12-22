@@ -12,8 +12,11 @@ import { join } from "node:path";
 import { parse, stringify } from "smol-toml";
 import type { WakeMode } from "./coordination/wake.js";
 import { ConfigError } from "./config.js";
+import type { ClaudeStartup } from "./seat/claude-startup.js";
 
 export interface Settings {
+  /** Per-launch defaults for Claude seats managed by Room on this machine. */
+  claudeStartup?: ClaudeStartup;
   /** Your name in the transcript. */
   human?: string;
   /** Who joins a room when you name no seats. */
@@ -73,6 +76,7 @@ function readSettings(path: string): Settings {
       ? Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "string")) as Record<string, string>
       : undefined;
   return {
+    claudeStartup: readClaudeStartup(doc.claudeStartup, path),
     human: str(doc.human),
     seats: strs(doc.seats),
     roles: map(doc.roles),
@@ -84,6 +88,26 @@ function readSettings(path: string): Settings {
     shareSkills: typeof doc.shareSkills === "boolean" ? doc.shareSkills : undefined,
     shareMcp: strs(doc.shareMcp),
     deskLinks: strs(doc.deskLinks),
+  };
+}
+
+function readClaudeStartup(value: unknown, path: string): ClaudeStartup | undefined {
+  if (value === undefined) return;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new ConfigError(`${path}: expected a [claudeStartup] table`);
+  const { skipPlugins, roomMcpOnly, skillDescriptionChars } = value as Record<string, unknown>;
+  if (skipPlugins !== undefined && (!Array.isArray(skipPlugins) ||
+      !skipPlugins.every(id => typeof id === "string" && /^[\w.-]+@[\w.-]+$/.test(id))))
+    throw new ConfigError(`${path}: claudeStartup.skipPlugins needs a list of plugin@marketplace IDs`);
+  if (roomMcpOnly !== undefined && typeof roomMcpOnly !== "boolean")
+    throw new ConfigError(`${path}: claudeStartup.roomMcpOnly must be true or false`);
+  if (skillDescriptionChars !== undefined && (typeof skillDescriptionChars !== "number" ||
+      !Number.isSafeInteger(skillDescriptionChars) || skillDescriptionChars < 1))
+    throw new ConfigError(`${path}: claudeStartup.skillDescriptionChars must be a positive integer`);
+  return {
+    ...(skipPlugins ? { skipPlugins } : {}),
+    ...(roomMcpOnly !== undefined ? { roomMcpOnly } : {}),
+    ...(skillDescriptionChars ? { skillDescriptionChars } : {}),
   };
 }
 

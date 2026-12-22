@@ -98,6 +98,22 @@ export class Transcript {
   }
 }
 
+/** renderDelta can read the original text from interleaved tool steps instead
+ * of entry.text. Count those steps in a fresh seat's historical context budget
+ * and shorten a copy only. The live request and wake bypass this function. */
+export function historyExcerpt(entry: Entry, hasTools: boolean): { entry: Entry; size: number } {
+  const steps = entry.steps?.items ?? [];
+  const legacy = entry.activity?.lines ?? [];
+  const trace = steps.reduce((n, s) => n + 24 + ("tool" in s ? s.tool : s.text).length, 0);
+  const size = Math.max(entry.text.length, trace) + legacy.reduce((n, line) => n + line.length + 5, 0);
+  if (size <= 2000) return { entry, size };
+  const recover = hasTools ? "use show for full text" : "ask for full text in the room";
+  const notice = `[entry #${entry.id} shortened, ${recover}]`;
+  const text = entry.text.length > 2000 ? entry.text.slice(0, 2000) + "… " + notice : entry.text;
+  const toolNote = (steps.length || legacy.length) && text === entry.text ? { seat: entry.steps?.seat ?? entry.activity!.seat, lines: [notice] } : undefined;
+  return { entry: { ...entry, text, steps: undefined, activity: toolNote }, size: text.length + (toolNote ? notice.length : 0) };
+}
+
 /** A line that looks like a speaker label, e.g. `[Corina]: ...` or `  [room]: ...`. */
 const LABEL_LINE = /^(\s*)((?:#\d+\s+)?\[[^\]\n]+\](?: ↳ #\d+)?:)/;
 

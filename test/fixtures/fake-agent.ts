@@ -34,7 +34,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { request } from "node:http";
 import { createInterface } from "node:readline";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -58,7 +58,12 @@ const cfg = {
   strayReply: opt("--stray-reply"),
   mcpHttp: flag("--mcp-http"),
   handoff: opt("--handoff"),
+  metaLog: opt("--meta-log"),
 };
+
+function recordMeta(op: string, meta: unknown) {
+  if (cfg.metaLog) appendFileSync(cfg.metaLog, JSON.stringify({ op, meta }) + "\n");
+}
 
 /** MCP servers each session was given; not persisted, as a real harness would re-read them on resume. */
 const mcpBySession = new Map<string, acp.McpServer[]>();
@@ -307,7 +312,7 @@ async function main() {
     .agent({ name: "fake-agent" })
     .onRequest(acp.methods.agent.initialize, () => ({
       protocolVersion: acp.PROTOCOL_VERSION,
-      agentInfo: { name: "fake-agent", version: "1.0.0" },
+      agentInfo: { name: opt("--agent-name") ?? "fake-agent", version: "1.0.0" },
       agentCapabilities: {
         loadSession: cfg.load,
         mcpCapabilities: { http: cfg.mcpHttp },
@@ -316,6 +321,7 @@ async function main() {
       authMethods: [],
     }))
     .onRequest(acp.methods.agent.session.new, (ctx) => {
+      recordMeta("new", ctx.params._meta);
       // A plain Error becomes a bare "Internal error" on the wire, as with real harnesses;
       // detail travels only as RequestError data. `auth` mimics a harness wanting a login.
       if (cfg.failSession === "auth") throw acp.RequestError.authRequired({ message: "run `fake login` first" });
@@ -336,6 +342,7 @@ async function main() {
       return {};
     })
     .onRequest(acp.methods.agent.session.resume, (ctx) => {
+      recordMeta("resume", ctx.params._meta);
       if (!cfg.resume) throw new Error("resume not supported");
       const s = loadState(ctx.params.sessionId);
       if (!s) throw new Error("no such session");
@@ -345,6 +352,7 @@ async function main() {
       return { modes: modes() ?? null };
     })
     .onRequest(acp.methods.agent.session.load, async (ctx) => {
+      recordMeta("load", ctx.params._meta);
       if (!cfg.load) throw new Error("load not supported");
       const s = loadState(ctx.params.sessionId);
       if (!s) throw new Error("no such session");

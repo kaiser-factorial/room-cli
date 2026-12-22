@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { childEnv } from "../env.js";
 import { recipeFor, type CliRecipe } from "./cli-recipes.js";
+import { claudeLaunchArgs, type ClaudeStartup } from "./claude-startup.js";
 import type { PermissionDecider, Seat, SeatConfig, SeatEvent, SeatInfo } from "./types.js";
 
 export class CliSeat implements Seat {
@@ -27,6 +28,7 @@ export class CliSeat implements Seat {
     readonly config: SeatConfig,
     // Kept for interface symmetry; a CLI turn has nothing to forward.
     _decide: PermissionDecider,
+    private readonly claudeStartup?: ClaudeStartup,
   ) {
     this.name = config.name;
     this.recipe = recipeFor(config.cli, config.command);
@@ -61,6 +63,7 @@ export class CliSeat implements Seat {
       // The prompt is a positional argument in every recipe; never let it read as a flag.
       prompt: text.startsWith("-") ? ` ${text}` : text,
       sessionId: this.sid,
+      launchArgs: this.recipe.id === "claude" && this.claudeStartup ? claudeLaunchArgs(this.claudeStartup, this.config.args) : [],
       cwd: this.cwd,
       scratchFile: join(this.scratchDir, `turn-${this.turns}.txt`),
     };

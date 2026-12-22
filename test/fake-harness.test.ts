@@ -13,6 +13,8 @@ import { runDoctor } from "../src/doctor.js";
 import { EXIT } from "../src/exit-codes.js";
 import { Room, type RoomUI } from "../src/room.js";
 import { AcpSeat, Chan, strayFilter } from "../src/seat/acp.js";
+import { createSeat } from "../src/seat/index.js";
+import { CLAUDE_ROOM_SCOPE } from "../src/seat/claude-startup.js";
 import type { PermissionRequestView, SeatEvent } from "../src/seat/types.js";
 import { fakeAcpSeat, fakeCliSeat } from "./fixtures/index.js";
 
@@ -39,6 +41,39 @@ async function collect(seat: AcpSeat, prompt: string): Promise<{ text: string; e
 }
 
 describe("AcpSeat against the fake agent", () => {
+  it("appends only static Room guidance on Claude new, resume and load, without changing other adapters or probes", async () => {
+    const cwd = tmp("context");
+    const capture = join(cwd, "meta.jsonl");
+    const claude = ["--agent-name", "@agentclientprotocol/claude-agent-acp"];
+    const config = (args: string[]) => fakeAcpSeat("claude", ["--meta-log", capture, ...args], cwd, { prompt: "private persona" });
+    const managed = (args: string[]) => createSeat(config(args), async () => "cancel", undefined, {
+      skipPlugins: ["example@local"], roomMcpOnly: true,
+    });
+    const first = managed(claude);
+    let sid: string;
+    try {
+      await first.start();
+      sid = await first.newSession(cwd);
+    } finally { await first.stop(); }
+    for (const mode of ["--resume", "--load"]) {
+      const seat = managed([...claude, mode]);
+      try {
+        await seat.start();
+        expect(await seat.resumeSession!(sid, cwd)).toBe(true);
+      } finally { await seat.stop(); }
+    }
+    for (const seat of [managed([]), new AcpSeat(config(claude), async () => "cancel")]) {
+      try {
+        await seat.start();
+        await seat.newSession(cwd);
+      } finally { await seat.stop(); }
+    }
+    const meta = { systemPrompt: { append: CLAUDE_ROOM_SCOPE },
+      claudeCode: { options: { settings: { enabledPlugins: { "example@local": false } }, strictMcpConfig: true } } };
+    const requests = readFileSync(capture, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(requests).toEqual([{ op: "new", meta }, { op: "resume", meta }, { op: "load", meta }, { op: "new" }, { op: "new" }]);
+  }, 30_000);
+
   it("handshakes, advertises modes, switches mode, and streams a reply", async () => {
     const seat = new AcpSeat(fakeAcpSeat("f", ["--modes"]), async () => "cancel");
     const info = await seat.start();

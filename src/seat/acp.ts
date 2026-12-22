@@ -23,6 +23,7 @@ import type {
   ToolContentView,
 } from "./types.js";
 import { childEnv, resolveCommand } from "../env.js";
+import { CLAUDE_ACP, claudeSessionMeta, type ClaudeStartup } from "./claude-startup.js";
 import type { McpEndpoint } from "../server/mcp.js";
 import type { McpServerEntry } from "../discover.js";
 
@@ -72,6 +73,7 @@ export class AcpSeat implements Seat {
   private sid?: string;
   private newSessionResponse?: acp.NewSessionResponse;
   private caps?: acp.InitializeResponse["agentCapabilities"];
+  private claudeAdapter = false;
   private readonly updates = new Chan<acp.SessionNotification>();
   private stderr = "";
   /** Ends the reader of the turn before this one. */
@@ -87,6 +89,7 @@ export class AcpSeat implements Seat {
     private readonly decide: PermissionDecider,
     /** Protocol oddities from this seat, for the room to show as its own lines. */
     private readonly notice: (text: string) => void = () => undefined,
+    private readonly claudeStartup?: ClaudeStartup,
   ) {
     this.name = config.name;
   }
@@ -142,6 +145,7 @@ export class AcpSeat implements Seat {
       throw err;
     });
     this.caps = init.agentCapabilities;
+    this.claudeAdapter = init.agentInfo?.name === CLAUDE_ACP;
     return {
       agentName: init.agentInfo?.name,
       agentVersion: init.agentInfo?.version,
@@ -180,8 +184,16 @@ export class AcpSeat implements Seat {
     return servers;
   }
 
+  /** Identify the adapter by its handshake, never the seat's display name. */
+  private sessionOptions(cwd: string): acp.NewSessionRequest {
+    return {
+      cwd, mcpServers: this.mcpServers(),
+      ...(this.claudeAdapter && this.claudeStartup ? { _meta: claudeSessionMeta(this.claudeStartup) } : {}),
+    };
+  }
+
   async newSession(cwd: string): Promise<string> {
-    const res = await this.agent().request(acp.methods.agent.session.new, { cwd, mcpServers: this.mcpServers() });
+    const res = await this.agent().request(acp.methods.agent.session.new, this.sessionOptions(cwd));
     this.newSessionResponse = res;
     this.sid = res.sessionId;
     this.updates.clear();
@@ -199,10 +211,10 @@ export class AcpSeat implements Seat {
     try {
       let res: { modes?: acp.SessionModeState | null; configOptions?: acp.NewSessionResponse["configOptions"] } | void;
       if (sessionCaps.resume) {
-        res = await this.agent().request(acp.methods.agent.session.resume, { sessionId, cwd, mcpServers: this.mcpServers() });
+        res = await this.agent().request(acp.methods.agent.session.resume, { sessionId, ...this.sessionOptions(cwd) });
       } else if (caps?.loadSession) {
         this.sid = sessionId; // route the replay into the queue, then discard it
-        res = await this.agent().request(acp.methods.agent.session.load, { sessionId, cwd, mcpServers: this.mcpServers() });
+        res = await this.agent().request(acp.methods.agent.session.load, { sessionId, ...this.sessionOptions(cwd) });
       } else {
         return false;
       }
@@ -236,7 +248,7 @@ export class AcpSeat implements Seat {
     const sessionCaps = (caps?.sessionCapabilities ?? {}) as Record<string, unknown>;
     if (!sessionCaps.fork) return undefined;
     try {
-      const res = (await this.agent().request(acp.methods.agent.session.fork, { sessionId, cwd, mcpServers: this.mcpServers() })) as {
+      const res = (await this.agent().request(acp.methods.agent.session.fork, { sessionId, ...this.sessionOptions(cwd) })) as {
         sessionId: string;
         modes?: acp.SessionModeState | null;
         configOptions?: acp.NewSessionResponse["configOptions"];

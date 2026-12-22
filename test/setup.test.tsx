@@ -29,6 +29,17 @@ afterEach(() => {
 });
 
 describe("settings and secrets", () => {
+  it("keeps Claude startup preferences local to Room and requires exact plugin IDs", () => {
+    const env = { ROOM_CONFIG_DIR: tmp("cfg") } as NodeJS.ProcessEnv;
+    const claudeStartup = { skipPlugins: ["example@local"], roomMcpOnly: true, skillDescriptionChars: 120 };
+    const path = saveSettings({ claudeStartup }, env);
+    expect(loadSettings(env).claudeStartup).toEqual(claudeStartup);
+    for (const invalid of ['skipPlugins = ["*"]', 'roomMcpOnly = "true"', "skillDescriptionChars = 0"]) {
+      writeFileSync(path, "[claudeStartup]\n" + invalid);
+      expect(() => loadSettings(env)).toThrow(/claudeStartup/);
+    }
+  });
+
   it("keeps the last room setup independent of defaults, including roles and personas", () => {
     const env = { ROOM_CONFIG_DIR: tmp("last-setup") } as NodeJS.ProcessEnv;
     const defaults = { seats: ["claude"], human: "Ana", tui: true };
@@ -232,6 +243,24 @@ describe("desks share the main checkout's ignored deps", () => {
 });
 
 describe("sharing skills and MCP servers with every seat", () => {
+  it("keeps explicitly Room-shared Claude servers available with strict MCP config", async () => {
+    const config = { name: "reviewer", adapter: "acp" as const, command: "claude-agent-acp" };
+    const seat = new ToolSeat(config);
+    seat.start = async () => ({ agentName: "@agentclientprotocol/claude-agent-acp", loadSession: false, authMethods: [] });
+    const room = await Room.open({
+      name: "strict", cwd: tmp("strict"), seats: [config], human: "Operator", git: false,
+      ui: { seatEvent() {}, askHuman: async () => "deny", status() {} },
+      claudeStartup: { roomMcpOnly: true },
+      shareMcp: [{ name: "docs", harness: "claude", source: "example", command: "docs" }],
+      makeSeat: () => seat as never,
+    });
+    try {
+      await room.start();
+      expect(seat.endpoint).toBeDefined();
+      expect(seat.extra).toEqual([expect.objectContaining({ name: "docs" })]);
+    } finally { await room.stop(); }
+  });
+
   it("the room's skills tools list and serve them; shared servers skip their own harness", async () => {
     const h = tmp("home");
     mkdirSync(join(h, "skills", "pdf"), { recursive: true });
@@ -375,6 +404,14 @@ describe("resuming", () => {
     expect(fakes.get("a")!.prompts[0]).toMatch(/^\[room\]: The room's instructions have changed since your session began/);
     await room.say("and again");
     expect(fakes.get("a")!.prompts[1]).not.toContain("instructions have changed");
+    await room.stop();
+    fakes = new Map();
+    room = await openWith(cwd, [{ name: "a", adapter: "acp", command: "x", role: "critic" }], fakes);
+    await room.say("resumed");
+    expect(fakes.get("a")!.prompts[0]).toContain("Reply as a within Corina's current limits.");
+    expect(fakes.get("a")!.prompts[0]).not.toContain("ROOM INSTRUCTIONS");
+    await room.say("continuing");
+    expect(fakes.get("a")!.prompts[1]).not.toContain("Reply as a within");
     await room.stop();
   });
 

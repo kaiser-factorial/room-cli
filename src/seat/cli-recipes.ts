@@ -7,6 +7,8 @@
 import { readFileSync } from "node:fs";
 
 export interface CliTurn {
+  /** Managed Claude settings go before the positional prompt. */
+  launchArgs?: string[];
   /** Text the human's message goes in. */
   prompt: string;
   /** Session id from a previous turn, if any. */
@@ -61,6 +63,7 @@ export const RECIPES: Record<string, CliRecipe> = {
       "json",
       "--permission-mode",
       "acceptEdits",
+      ...(t.launchArgs ?? []),
       ...(t.sessionId ? ["--resume", t.sessionId] : []),
       t.prompt,
     ],

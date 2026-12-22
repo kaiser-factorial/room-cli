@@ -216,6 +216,11 @@ describe("global managed conversations", () => {
     const earlier = "E".repeat(15_000);
     await first.room.say(`@a ${earlier}`);
     expect(first.stub.prompts[0]).toContain(earlier);
+    expect(first.stub.prompts[0]).not.toMatch(/Handoff omits|Use show|Ask for missing context/);
+    const noisy = first.room.transcript.append("peer", "message", earlier,
+      { seat: "peer", items: [{ tool: "OLD_TOOL_CALL" }, { text: earlier }] });
+    first.room.transcript.append("peer", "message", "useful conclusion",
+      { seat: "peer", items: [{ tool: "OLD_TOOL_CALL".repeat(300) }, { text: "useful conclusion" }] });
     await first.room.stop();
 
     const second = await open(record.id, b);
@@ -223,7 +228,11 @@ describe("global managed conversations", () => {
     await second.room.say(`@a ${current}`);
     expect(second.stub.prompts[0]).toContain(current);
     expect(second.stub.prompts[0]).not.toContain(earlier);
-    expect(second.stub.prompts[0]).toContain("shortened; use show for full text");
+    expect(second.stub.prompts[0]).toContain("shortened, ask for full text in the room");
+    expect(second.stub.prompts[0]).not.toContain("use show");
+    expect(second.stub.prompts[0]).toContain("useful conclusion");
+    expect(second.stub.prompts[0]).not.toContain("OLD_TOOL_CALL");
+    expect(second.room.transcript.entries.find(e => e.id === noisy.id)?.steps).toEqual(noisy.steps);
     await second.room.stop();
   });
 

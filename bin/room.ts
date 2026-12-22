@@ -251,7 +251,8 @@ function lineup(names: string[], roomFile: string | undefined, fallback: string[
 
 async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptions, setup?: Settings, managedId?: string): Promise<void> {
   const cwd = resolve(opts.cwd);
-  const saved = setup ?? withConfig(() => loadSettings());
+  const defaults = withConfig(() => loadSettings());
+  const saved = setup ?? defaults;
   const seats = withSessions(withPersonas(withRoles(withRoles(lineupSeats, settingRoles(lineupSeats, saved)), opts.role), saved), opts.session, opts.inPlace);
   const tui = opts.tui ?? saved.tui ?? false;
   const found = findMcpServers({ cwd });
@@ -272,6 +273,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     turnTimeoutMs: Number(opts.turnTimeout) * 1000,
     skillLibrary: await SkillLibrary.open({ cwd, enabled: saved.shareSkills !== false }),
     shareMcp: found.filter((m) => saved.shareMcp?.includes(m.name)),
+    claudeStartup: defaults.claudeStartup,
     deskLinks: saved.deskLinks,
     landCheck: opts.landCheck ?? (opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)).landCheck : undefined),
   };
@@ -633,6 +635,7 @@ program
       human: opts.human ?? saved.human ?? "Corina",
       skillLibrary: await SkillLibrary.open({ enabled: saved.shareSkills !== false }),
       shareMcp: findMcpServers().filter((m) => saved.shareMcp?.includes(m.name)),
+      claudeStartup: saved.claudeStartup,
       resolveShareMcp: (cwd) => findMcpServers({ cwd }).filter((m) => saved.shareMcp?.includes(m.name)),
       git: opts.git ? undefined : false,
       desks: opts.desks,

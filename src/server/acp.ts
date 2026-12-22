@@ -26,6 +26,7 @@ import type { HumanChoice } from "../permissions.js";
 import { Room, type RoomMode, type RoomUI, type RoundResult } from "../room.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent, ToolContentView } from "../seat/types.js";
 import { describeError } from "../seat/acp.js";
+import type { ClaudeStartup } from "../seat/claude-startup.js";
 import { SkillLibrary } from "../skill-library.js";
 import type { Entry } from "../transcript.js";
 import { sanitizeForTerminal } from "../ui/repl.js";
@@ -39,6 +40,7 @@ export interface AcpServerOptions {
   skills?: Skill[];
   skillLibrary?: SkillLibrary;
   shareMcp?: McpServerEntry[];
+  claudeStartup?: ClaudeStartup;
   resolveShareMcp?: (cwd: string) => McpServerEntry[];
   /** Commit per turn on a `room/<name>` branch. Default: when the session's cwd is a repo. */
   git?: boolean;
@@ -161,6 +163,7 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
         skills: opts.skills,
         skillLibrary,
         shareMcp,
+        claudeStartup: opts.claudeStartup,
       });
       // An editor has no way to ask about a limit: a model decides when OPENROUTER_API_KEY is set, else limits hold.
       room.useModerator(process.env.OPENROUTER_API_KEY ? "auto" : "off");

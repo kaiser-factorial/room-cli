@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { RECIPES, recipeFor } from "../src/seat/cli-recipes.js";
 import { CliSeat } from "../src/seat/cli.js";
 import { personaText } from "../src/preamble.js";
+import { CLAUDE_ROOM_SCOPE, claudeLaunchArgs, claudeSessionMeta } from "../src/seat/claude-startup.js";
 
 let dir: string;
 afterEach(() => dir && rmSync(dir, { recursive: true, force: true }));
@@ -12,10 +13,23 @@ afterEach(() => dir && rmSync(dir, { recursive: true, force: true }));
 describe("cli recipes", () => {
   const turn = { prompt: "hi", cwd: "/w", scratchFile: "/w/last.txt" };
 
+  it("keeps scoped Claude filters consistent between ACP and CLI and respects explicit CLI settings", () => {
+    const prefs = { skipPlugins: ["example@local"], roomMcpOnly: true, skillDescriptionChars: 120 };
+    const settings = { enabledPlugins: { "example@local": false }, skillListingMaxDescChars: 120 };
+    expect(claudeSessionMeta(prefs)).toEqual({
+      systemPrompt: { append: CLAUDE_ROOM_SCOPE },
+      claudeCode: { options: { settings, strictMcpConfig: true } },
+    });
+    expect(claudeLaunchArgs(prefs)).toEqual(["--append-system-prompt", CLAUDE_ROOM_SCOPE, "--settings", JSON.stringify(settings), "--strict-mcp-config"]);
+    expect(claudeLaunchArgs(prefs, ["--settings=custom.json", "--append-system-prompt-file", "extra", "--strict-mcp-config"])).toEqual([]);
+    expect(claudeSessionMeta({ skipPlugins: [], roomMcpOnly: false })).toEqual({ systemPrompt: { append: CLAUDE_ROOM_SCOPE } });
+  });
+
   it("claude: json result and session id, resume flag on later turns", () => {
     const r = RECIPES.claude;
     expect(r.args(turn)).toEqual(["-p", "--output-format", "json", "--permission-mode", "acceptEdits", "hi"]);
     expect(r.args({ ...turn, sessionId: "s1" })).toContain("--resume");
+    expect(r.args({ ...turn, launchArgs: claudeLaunchArgs({}), sessionId: "s1" }).slice(-5)).toEqual(["--append-system-prompt", CLAUDE_ROOM_SCOPE, "--resume", "s1", "hi"]);
     expect(r.parse(`{"result":"pong","session_id":"abc","is_error":false}`, turn)).toEqual({
       text: "pong",
       sessionId: "abc",
