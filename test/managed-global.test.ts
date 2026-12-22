@@ -67,6 +67,32 @@ function repo(file: string) {
 }
 
 describe("global managed conversations", () => {
+  it("keeps an idle seat's session through a profile change and still sends a bounded first handoff", async () => {
+    process.env.ROOM_CONFIG_DIR = tmp();
+    const cwd = tmp();
+    const record = createManagedRoom(cwd, "review");
+    const first = await open(record.id, cwd);
+    const original = first.stub.sid;
+    first.room.addPin("keep this for the first turn");
+    for (let n = 0; n < 25; n++) await command(first.room, `/work update ${n}`);
+    expect(first.stub.prompts).toHaveLength(0);
+    await first.room.stop();
+    let stub!: FakeSeat;
+    const room = await Room.open({
+      managed: { id: record.id }, name: "review", cwd, seats: [seat], human: "Corina",
+      profileOverrides: { a: "discussion" }, ui, git: false, tools: false, makeSeat: c => stub = new FakeSeat(c),
+    });
+    try {
+      await room.start();
+      expect(stub.sid).toBe(original);
+      expect(stub.prompts).toHaveLength(0);
+      await room.say("@a hello");
+      expect(stub.prompts[0]).toContain("Startup profile · discussion");
+      expect(stub.prompts[0]).toContain("keep this for the first turn");
+      expect(stub.prompts[0]).toContain("Handoff omits");
+    } finally { await room.stop(); }
+  });
+
   it("preserves handoffs, supersession, holds and native IDs across a restart and bounded project handoff", async () => {
     process.env.ROOM_CONFIG_DIR = tmp();
     const cwd = tmp();

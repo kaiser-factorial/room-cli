@@ -1,6 +1,7 @@
 import { Box, Text, useInput } from "ink";
 import { useState } from "react";
-import { filterSkills, originsOf, readSkill, skillLabel, type Skill, type SkillFilter } from "../../skills.js";
+import { originsOf, readSkill, skillLabel, type Skill, type SkillFilter } from "../../skills.js";
+import { parentTopic, skillBranch } from "../../skill-tree.js";
 import { sanitizeForTerminal } from "../terminal.js";
 import { skillTextRows } from "../skill-text.js";
 
@@ -15,11 +16,13 @@ export function SkillPicker({ skills, filter, onClose, active = true }: {
   active?: boolean;
 }) {
   const [query, setQuery] = useState(filter.query ?? "");
+  const [path, setPath] = useState(filter.path ?? "");
+  const [trail, setTrail] = useState<number[]>([]);
   const [selected, setSelected] = useState(filter.offset ?? 0);
   const [detail, setDetail] = useState<string[] | undefined>();
   const [detailTitle, setDetailTitle] = useState("");
   const [scroll, setScroll] = useState(0);
-  const matches = filterSkills(skills, { ...filter, query });
+  const { rows: matches, count } = skillBranch(skills, { ...filter, path, query });
   const picked = Math.min(selected, Math.max(0, matches.length - 1));
   const listStart = Math.floor(picked / LIST_ROWS) * LIST_ROWS;
 
@@ -27,6 +30,12 @@ export function SkillPicker({ skills, filter, onClose, active = true }: {
     if (!active) return;
     if (key.escape) {
       if (detail) setDetail(undefined);
+      else if (path) {
+        setPath(parentTopic(path));
+        setQuery("");
+        setSelected(trail.at(-1) ?? 0);
+        setTrail(trail.slice(0, -1));
+      }
       else onClose();
       return;
     }
@@ -49,8 +58,15 @@ export function SkillPicker({ skills, filter, onClose, active = true }: {
       return;
     }
     if (key.return) {
-      const skill = matches[picked];
-      if (!skill) return;
+      const row = matches[picked];
+      if (!row) return;
+      if ("path" in row) {
+        setTrail([...trail, picked]);
+        setPath(row.path);
+        setSelected(0);
+        return;
+      }
+      const { skill } = row;
       setDetailTitle(skillLabel(skill, skills));
       try {
         setDetail(skillTextRows(sanitizeForTerminal(readSkill(skill))));
@@ -93,11 +109,17 @@ export function SkillPicker({ skills, filter, onClose, active = true }: {
 
   return (
     <Box flexDirection="column" marginTop={1} borderStyle="round" borderColor="yellow" paddingX={1}>
-      <Text bold>Skills in this room</Text>
+      <Text bold wrap="truncate-end">{`Skills in this room · ${path || "all topics"} · ${count} skill${count === 1 ? "" : "s"}`}</Text>
       <Text wrap="truncate-end">{`Search: ${query}`}<Text inverse> </Text></Text>
-      <Text dimColor>{`${matches.length} matches${matches.length ? ` · ${listStart + 1}–${Math.min(listStart + LIST_ROWS, matches.length)} shown` : ""} · ↑↓ choose · Enter read · Esc close`}</Text>
-      {matches.length ? matches.slice(listStart, listStart + LIST_ROWS).map((skill, i) => {
+      <Text dimColor>{`${matches.length} match${matches.length === 1 ? "" : "es"}${matches.length ? ` · ${listStart + 1}–${Math.min(listStart + LIST_ROWS, matches.length)} shown` : ""} · ↑↓ choose · Enter open · Esc ${path ? "back" : "close"}`}</Text>
+      {matches.length ? matches.slice(listStart, listStart + LIST_ROWS).map((row, i) => {
         const index = listStart + i;
+        if ("path" in row) return (
+          <Text key={row.path} inverse={index === picked} wrap="truncate-end">
+            {index === picked ? "› " : "  "}<Text color="cyan" bold>{row.path.split("/").at(-1)}/</Text>{` · ${row.count} skill${row.count === 1 ? "" : "s"}`}
+          </Text>
+        );
+        const { skill } = row;
         const sources = [...new Set(originsOf(skill).map((o) => o.harness))].join(", ");
         return (
           <Text key={skill.id ?? `${skill.name}:${index}`} inverse={index === picked} wrap="truncate-end">

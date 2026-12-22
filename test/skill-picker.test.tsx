@@ -31,6 +31,36 @@ function skills(count: number): Skill[] {
 }
 
 describe("/skills terminal browsers", () => {
+  it("traverses the same topics in the TUI and REPL without reading until selection", async () => {
+    const all = skills(3).map((s, i) => ({ ...s, category: ["game/audio", "game/input", "writing/files"][i] }));
+    const ui = render(<App store={new TuiStore()} human="Human" room="r" seats={() => []} flags={() => []} onSubmit={() => {}} skills={() => all} />);
+    const type = async (text: string) => { ui.stdin.write(text); await tick(); };
+    await tick();
+    await type("/skills");
+    await type("\r");
+    expect(strip(ui.lastFrame())).toContain("game/");
+    expect(strip(ui.lastFrame())).not.toContain("skill-00");
+    await type("\r");
+    expect(strip(ui.lastFrame())).toContain("input/");
+    await type("\u001b[B");
+    await type("\r");
+    expect(strip(ui.lastFrame())).toContain("game/input");
+    expect(strip(ui.lastFrame())).not.toContain("instruction 0");
+    await type("\r");
+    expect(strip(ui.lastFrame())).toContain("skill-01 instruction 0");
+    await type("\u001b");
+    await type("\u001b");
+    expect(strip(ui.lastFrame())).toContain("› input/");
+    ui.unmount();
+    const responses = ["2", "1", "q", "b", "b", "q"];
+    const lines: string[] = [];
+    const room = { skillLibrary: { active: all } } as unknown as Room;
+    await browseSkillsInRepl(room, "/skills --path game", async () => responses.shift() ?? null, line => lines.push(line));
+    expect(lines.join("\n")).toContain("skill-01 instruction 0");
+    expect(lines.join("\n")).not.toContain("skill-00 instruction");
+    expect(lines.join("\n")).toContain("writing/");
+  });
+
   it("keeps the TUI list bounded, filters while typing, and pages selected instructions", async () => {
     const all = skills(24);
     const store = new TuiStore();
@@ -67,7 +97,7 @@ describe("/skills terminal browsers", () => {
     ui.stdin.write("skill-04");
     await tick();
     frame = strip(ui.lastFrame());
-    expect(frame).toContain("1 matches");
+    expect(frame).toContain("1 match");
     expect(frame).toContain("skill-04");
     expect(frame).not.toContain("skill-23");
 
@@ -77,7 +107,7 @@ describe("/skills terminal browsers", () => {
     ui.stdin.write("d");
     expect(await decision).toBe("deny");
     await tick();
-    expect(strip(ui.lastFrame())).toContain("1 matches");
+    expect(strip(ui.lastFrame())).toContain("1 match");
     ui.stdin.write("\u001b");
     await tick();
     expect(strip(ui.lastFrame())).toContain("Corina>");

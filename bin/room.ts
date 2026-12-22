@@ -13,7 +13,8 @@ import readline from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { Command } from "commander";
-import { applyRoomFile, ConfigError, loadRoomFile, loadRoster, pickSeats } from "../src/config.js";
+import { applyRoomFile, ConfigError, loadRoomFile, loadRoster, pickSeats, profileOverrides } from "../src/config.js";
+import { defaultProfile } from "../src/profiles.js";
 import { runDoctor, type DoctorRow } from "../src/doctor.js";
 import { EXIT } from "../src/exit-codes.js";
 import { Room } from "../src/room.js";
@@ -154,6 +155,7 @@ interface StartOptions {
   auto?: boolean;
   tui?: boolean;
   role?: string[];
+  profile?: string[];
   session?: string[];
   inPlace?: boolean;
   wake?: string;
@@ -163,13 +165,18 @@ interface StartOptions {
   turnTimeout: string;
 }
 
+function startupOptions(cmd: Command): Command {
+  return cmd.option("--profile <[seat=]name>", "startup profile (coding, review, discussion). Repeat for overrides, e.g. --profile review --profile claude=coding",
+    (value: string, prior: string[] = []) => [...prior, value]);
+}
+
 function roomOptions(cmd: Command): Command {
-  return cmd
+  return startupOptions(cmd)
     .option("--hybrid", "let room join and MCP participants read and post to this native conversation for this run")
     .option("--hybrid-as <name>", "enable hybrid access under a distinct join name")
     .option("--cwd <dir>", "working directory the seats share", process.cwd())
     .option("--human <name>", "your name in the transcript (default: yours from the menu, else Corina)")
-    .option("--room-file <file>", "TOML with seats, modes, roles, and policy")
+    .option("--room-file <file>", "TOML with seats, profiles, modes, roles and policy")
     .option("--no-git", "do not branch or commit per turn")
     .option("--no-desks", "seats share one working directory instead of a worktree each")
     .option("--parallel", "start in parallel discussion mode")
@@ -253,7 +260,9 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
   const cwd = resolve(opts.cwd);
   const defaults = withConfig(() => loadSettings());
   const saved = setup ?? defaults;
-  const seats = withSessions(withPersonas(withRoles(withRoles(lineupSeats, settingRoles(lineupSeats, saved)), opts.role), saved), opts.session, opts.inPlace);
+  const file = opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)) : undefined;
+  const profiles = withConfig(() => profileOverrides(lineupSeats, opts.profile, file));
+  const seats = withSessions(withSeatDefaults(withRoles(withRoles(lineupSeats, settingRoles(lineupSeats, saved)), opts.role), saved), opts.session, opts.inPlace);
   const tui = opts.tui ?? saved.tui ?? false;
   const found = findMcpServers({ cwd });
   const base = {
@@ -262,6 +271,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     cwd,
     managed: managedId ? { id: managedId } : undefined,
     seats,
+    profileOverrides: profiles,
     human: opts.human ?? saved.human ?? "Corina",
     git: opts.git ? undefined : false,
     desks: opts.desks,
@@ -271,11 +281,11 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     cap: opts.cap !== undefined ? capOpt(opts.cap) : saved.cap === "off" ? null : saved.cap,
     mode: opts.parallel ? ("parallel" as const) : undefined,
     turnTimeoutMs: Number(opts.turnTimeout) * 1000,
-    skillLibrary: await SkillLibrary.open({ cwd, enabled: saved.shareSkills !== false }),
+    skillLibrary: await SkillLibrary.open({ cwd, enabled: saved.shareSkills !== false, categories: defaults.skillCategories }),
     shareMcp: found.filter((m) => saved.shareMcp?.includes(m.name)),
     claudeStartup: defaults.claudeStartup,
     deskLinks: saved.deskLinks,
-    landCheck: opts.landCheck ?? (opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)).landCheck : undefined),
+    landCheck: opts.landCheck ?? file?.landCheck,
   };
   const moderator = opts.moderator ?? saved.moderator ?? "auto";
   const resumeHint = (room: Room) => {
@@ -291,6 +301,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
       seats: seats.map((s) => s.name),
       human: base.human,
       roles: Object.fromEntries(seats.filter((s) => s.role).map((s) => [s.name, s.role!])),
+      profiles: Object.fromEntries(seats.map(s => [s.name, room.configOf(s.name).profile ?? "coding"])),
       wake: room.state.wake ?? "all",
       cap: room.state.cap === null ? "off" : (room.state.cap ?? 6),
       moderator,
@@ -349,9 +360,10 @@ function settingRoles(seats: SeatConfig[], saved: Settings): string[] {
     .map(([seat, role]) => `${seat}=${role}`);
 }
 
-/** Your saved personas, after whatever persona the roster gives a seat. */
-function withPersonas(seats: SeatConfig[], saved: Settings): SeatConfig[] {
-  return seats.map((s) => {
+/** Apply local defaults without mutating the roster. */
+function withSeatDefaults(seats: SeatConfig[], saved: Settings): SeatConfig[] {
+  return seats.map((seat) => {
+    const s = { ...seat, profile: defaultProfile(seat, saved) };
     const p = saved.personas?.[s.name];
     return p ? { ...s, prompt: [s.prompt, p].filter(Boolean).join("\n\n") } : s;
   });
@@ -400,15 +412,16 @@ async function runMenu(): Promise<void> {
       last: h.last,
     })),
   ].sort((a, b) => b.updated.getTime() - a.updated.getTime());
+  const settings = withConfig(() => loadSettings());
   const ctx: MenuContext = {
     roster: roster.seats,
     rosterFor: (target) => loadRoster(program.opts().roster, target).seats,
     roles: roleList(),
-    settings: withConfig(() => loadSettings()),
+    settings,
     lastSetup: withConfig(() => loadLastSetup()),
     firstRun: !hasSettings(),
     openrouterKey: process.env.OPENROUTER_API_KEY || loadSecrets().openrouterApiKey,
-    skills: (await SkillLibrary.open({ cwd })).active,
+    skills: (await SkillLibrary.open({ cwd, categories: settings.skillCategories })).active,
     mcp: findMcpServers({ cwd }),
     rooms: pastRooms,
     transcript: (room) => room.kind === "managed"
@@ -592,6 +605,7 @@ roomOptions(
   }
   const name = opts.name ?? freshManagedName(cwd);
   const seats = lineup(names, opts.roomFile, [], cwd);
+  withConfig(() => profileOverrides(seats, opts.profile));
   if (opts.hybrid || opts.hybridAs !== undefined) checkHubBinding(opts.hybridAs ?? name, null);
   const saved = createManagedRoom(cwd, name);
   if (!opts.name && name !== "main") console.error(`room: opening a new room, "${name}" (room resume <id> continues an old one)`);
@@ -604,11 +618,10 @@ roomOptions(
     .description("Continue a saved conversation in the current project (or --cwd); reattach this project's sessions when available"),
 ).action(async (ref: string, names: string[], opts: StartOptions) => runSavedRoom(ref, names, opts));
 
-program
-  .command("acp [seats...]")
+startupOptions(program.command("acp [seats...]"))
   .description("Serve the room as an ACP agent on stdio, for an editor (Zed, VS Code); each editor session is a room")
   .option("--human <name>", "your name in the transcript (default: the menu's, else Corina)")
-  .option("--room-file <file>", "TOML with seats, modes, roles, and policy")
+  .option("--room-file <file>", "TOML with seats, profiles, modes, roles and policy")
   .option("--no-git", "do not branch or commit per turn")
   .option("--no-desks", "seats share one working directory instead of a worktree each")
   .option("--parallel", "new rooms start in parallel discussion mode")
@@ -627,13 +640,14 @@ program
     const saved = withConfig(() => loadSettings());
     const seatsFor = (cwd: string) => {
       const selected = lineup(names, opts.roomFile, [], cwd);
-      return withPersonas(withRoles(selected, settingRoles(selected, saved)), saved);
+      return withSeatDefaults(withRoles(selected, settingRoles(selected, saved)), saved);
     };
     const server = serveAcp(stream, {
       seats: seatsFor(process.cwd()),
+      profileOverrides: withConfig(() => profileOverrides(seats, opts.profile, opts.roomFile ? loadRoomFile(opts.roomFile) : undefined)),
       resolveSeats: seatsFor,
       human: opts.human ?? saved.human ?? "Corina",
-      skillLibrary: await SkillLibrary.open({ enabled: saved.shareSkills !== false }),
+      skillLibrary: await SkillLibrary.open({ enabled: saved.shareSkills !== false, categories: saved.skillCategories }),
       shareMcp: findMcpServers().filter((m) => saved.shareMcp?.includes(m.name)),
       claudeStartup: saved.claudeStartup,
       resolveShareMcp: (cwd) => findMcpServers({ cwd }).filter((m) => saved.shareMcp?.includes(m.name)),

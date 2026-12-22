@@ -106,12 +106,14 @@ export class SkillLibrary {
   readonly enabled: boolean;
   warnings: string[] = [];
   active: Skill[] = [];
+  readonly categories?: Record<string, string>;
   private native: Skill[] = [];
   private imports: ImportRecord[] = [];
   private codexPlugins?: NativePlugin[];
   private notices: string[] = [];
   private runGit: GitRunner;
   static async open(o: SkillWhere & {
+    categories?: Record<string, string>;
     active?: Skill[];
     enabled?: boolean;
   } = {}): Promise<SkillLibrary> {
@@ -141,11 +143,13 @@ export class SkillLibrary {
     this.rebuild();
   }
   constructor(o: SkillWhere & {
+    categories?: Record<string, string>;
     active?: Skill[];
     enabled?: boolean;
     runGit?: GitRunner;
   } = {}) {
     this.runGit = o.runGit ?? safeGit;
+    this.categories = o.categories;
     this.where = { home: o.home ?? homedir(), cwd: o.cwd ?? process.cwd(), config: o.config ?? configDir() };
     this.enabled = o.enabled !== false;
     this.native = o.active ?? findSkills(this.where);
@@ -177,6 +181,11 @@ export class SkillLibrary {
         imported.push({ name: s.name, description: "Imported plugin command", harness: s.harness, dir: s.dir, file: s.file, kind: "command", digest: entry.digest, origins: [s] });
     }
     this.active = this.enabled ? dedupeSkills([...this.native, ...imported]) : [];
+    if (this.categories) {
+      const categories = new Map(Object.entries(this.categories));
+      for (const skill of this.active)
+        skill.category = categories.get(skill.id!) ?? categories.get(skill.name) ?? skill.category;
+    }
   }
   sources(): SkillMarket[] {
     const markets = findSkillMarkets(this.where);

@@ -188,7 +188,7 @@ export class AcpSeat implements Seat {
   private sessionOptions(cwd: string): acp.NewSessionRequest {
     return {
       cwd, mcpServers: this.mcpServers(),
-      ...(this.claudeAdapter && this.claudeStartup ? { _meta: claudeSessionMeta(this.claudeStartup) } : {}),
+      ...(this.claudeAdapter && this.claudeStartup ? { _meta: claudeSessionMeta(this.claudeStartup, this.config.profile) } : {}),
     };
   }
 

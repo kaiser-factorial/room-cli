@@ -9,6 +9,7 @@
  * same server through `mcp-bridge.ts` over stdio.
  */
 import { replyId } from "@kaiser-factorial/room-protocol";
+import { offersTool, type StartupProfile } from "../profiles.js";
 import type { HistoryOptions } from "../coordination/history.js";
 import { coordinateTool, historyTool, pinsTool, previewTool, whoTool } from "../coordination/tools.js";
 import { randomBytes } from "node:crypto";
@@ -28,7 +29,7 @@ export interface RoomTools {
   status(seat: string): string;
   show(seat: string, args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string;
   diff(seat: string, args: { seat?: string }): Promise<string>;
-  skills(seat: string, args: { query?: string; harness?: string; marketplace?: string; offset?: number }): string;
+  skills(seat: string, args: { path?: string; details?: boolean; query?: string; harness?: string; marketplace?: string; offset?: number }): string;
   skill(seat: string, name: string, source?: string): string;
   skillMarket(seat: string, args: { query?: string; harness?: string; marketplace?: string; offset?: number }): string;
 }
@@ -86,8 +87,12 @@ export const TOOLS = [
   {
     name: "skills",
     description:
-      "Search the skills set up in any seat's harness on this machine (Claude, Codex, Gemini, Hermes, shared), offered to every seat. Pass a query (words to match in a skill's name or description); without one you get a count and a sample. Then `skill` gives one in full.",
-    inputSchema: { type: "object", properties: { query: { type: "string" }, harness: { type: "string" }, marketplace: { type: "string" }, offset: { type: "integer", minimum: 0 } } },
+      "Browse active Room skills by topic. Start empty, follow a returned path or search with query. Up to 8 entries per page. Use skill to read one entry.",
+    inputSchema: { type: "object", properties: {
+      path: { type: "string", description: "Topic path from skills" },
+      details: { type: "boolean", description: "Include exact IDs and source selectors" },
+      query: { type: "string" }, harness: { type: "string" }, marketplace: { type: "string" }, offset: { type: "integer", minimum: 0 },
+    } },
   },
   {
     name: "skill",
@@ -113,7 +118,7 @@ export class RoomMcp {
   private port = 0;
   private readonly tokens = new Map<string, string>();
 
-  constructor(private readonly tools: RoomTools) {}
+  constructor(private readonly tools: RoomTools, private readonly profile: (seat: string) => StartupProfile = () => "coding") {}
 
   async start(): Promise<void> {
     this.server = createServer((req, res) =>
@@ -185,11 +190,12 @@ export class RoomMcp {
       case "ping":
         return ok({});
       case "tools/list":
-        return ok({ tools: TOOLS });
+        return ok({ tools: TOOLS.filter(tool => offersTool(this.profile(seat), tool.name)) });
       case "tools/call": {
         const name = String(m.params?.name ?? "");
         const args = (m.params?.arguments ?? {}) as Record<string, unknown>;
         try {
+          if (!offersTool(this.profile(seat), name)) throw new Error(`no tool ${name} for this startup profile`);
           const text = await this.call(seat, name, args);
           return ok({ content: [{ type: "text", text }] });
         } catch (err) {
@@ -229,7 +235,9 @@ export class RoomMcp {
       case "diff":
         return this.tools.diff(seat, { seat: str(a.seat) });
       case "skills":
-        return this.tools.skills(seat, { query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
+        if (a.path !== undefined && typeof a.path !== "string") throw new Error("path needs a topic name");
+        if (a.offset !== undefined && (!Number.isSafeInteger(a.offset) || Number(a.offset) < 0)) throw new Error("offset needs a nonnegative integer");
+        return this.tools.skills(seat, { path: str(a.path), details: a.details === true, query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
       case "skill_market":
         return this.tools.skillMarket(seat, { query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
       case "skill": {

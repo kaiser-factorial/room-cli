@@ -40,7 +40,9 @@ import { BACKGROUND, buildPreamble, LAND, PASS, roleList, rolePrompt } from "./p
 import { humanTags, parseAddress } from "./scheduler.js";
 import { describeError, withTimeout } from "./seat/acp.js";
 import { createSeat } from "./seat/index.js";
+import { codexCatalogSeat } from "./seat/codex-startup.js";
 import { CLAUDE_ACP, type ClaudeStartup } from "./seat/claude-startup.js";
+import { PROFILES, type StartupProfile } from "./profiles.js";
 import { pickAskMode } from "./seat/modes.js";
 import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEvent } from "./seat/types.js";
 import { historyExcerpt, neutralizeLabels, renderDelta, Transcript, type Entry } from "./transcript.js";
@@ -49,6 +51,7 @@ import { replyId, resolveReply, type WakeEvent } from "@kaiser-factorial/room-pr
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
 import { Hub, checkHubBinding } from "./hub/hub.js";
 import { processStart, recordRoom } from "./history.js";
+import { describeSkills, topicSummary } from "./skill-tree.js";
 import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } from "./discover.js";
 import { SkillLibrary } from "./skill-library.js";
 import { resolveSkill } from "./skills.js";
@@ -81,6 +84,8 @@ export interface RoomOptions {
   hybrid?: string;
   cwd: string;
   seats: SeatConfig[];
+  /** Explicit per-launch choices (CLI or room file), including on resume. */
+  profileOverrides?: Record<string, StartupProfile>;
   human: string;
   ui: RoomUI;
   /** Where the transcript and state live. Default: `<cwd>/.room/<name>`. */
@@ -114,7 +119,7 @@ export interface RoomOptions {
   /** Skills found in the harnesses' configs, offered to every seat through the `skills` tool. */
   skills?: Skill[];
   skillLibrary?: SkillLibrary;
-  /** MCP servers from the harnesses' configs to hand to every seat (not back to the harness that has it). */
+  /** Extra MCP servers to share with coding seats, skipping servers they already load. */
   shareMcp?: McpServerEntry[];
   claudeStartup?: ClaudeStartup;
   /** Ignored paths a desk links from the main checkout (globs by name). Default: DEFAULT_DESK_LINKS; [] for none. */
@@ -142,6 +147,7 @@ export interface RoomState {
   cap?: number | null;
   /** Roles set with `/role`, over the roster's. `null`: no role. */
   roles?: Record<string, string | null>;
+  profiles?: Record<string, StartupProfile>;
   /** The lineup, in roster order, as last opened. `room resume` reopens it. */
   seats?: string[];
   cursors: Record<string, number>;
@@ -342,6 +348,7 @@ export class Room {
           wake: previous?.wake,
           cap: previous?.cap,
           roles: previous?.roles,
+          profiles: previous?.profiles,
           seats: previous?.seats,
           cursors: {},
           sessions: {},
@@ -350,6 +357,16 @@ export class Room {
           contextIds: {},
         };
     this.state.contextIds ??= {};
+    const profiles = new Map(Object.entries(this.state.profiles ?? {}));
+    const overrides = new Map(Object.entries(opts.profileOverrides ?? {}));
+    const seats = opts.seats.map(seat => {
+      const profile = overrides.get(seat.name) ?? profiles.get(seat.name) ?? seat.profile ?? "coding";
+      if (!PROFILES.includes(profile)) throw new ConfigError(`Unknown startup profile for ${seat.name}`);
+      profiles.set(seat.name, profile);
+      return { ...seat, profile };
+    });
+    this.state.profiles = Object.fromEntries(profiles);
+    this.opts = { ...opts, seats };
     this.state.mode ??= "sequential";
     if (opts.auto) this.state.auto = true;
     this.mod = opts.moderator;
@@ -604,7 +621,7 @@ export class Room {
       log: (line) => ui.status(line),
     });
     if (this.opts.tools !== false) {
-      this.mcp = new RoomMcp(this.toolsFor());
+      this.mcp = new RoomMcp(this.toolsFor(), name => this.configOf(name).profile ?? "coding");
       await this.mcp.start();
     }
     try {
@@ -699,7 +716,8 @@ export class Room {
           : seatConfig;
         const cwd = this.seatCwd(config.name);
         const notice = (text: string) => ui.status(`${this.label(config.name)} ${text}`);
-        const seat = this.opts.makeSeat ? this.opts.makeSeat(config, decide, notice) : createSeat(config, decide, notice, this.opts.claudeStartup);
+        const launch = this.mcp ? codexCatalogSeat(config, this.sharedSkills, cwd) : config;
+        const seat = this.opts.makeSeat ? this.opts.makeSeat(launch, decide, notice) : createSeat(launch, decide, notice, this.opts.claudeStartup);
         this.seats.set(config.name, seat);
         const info = await seat.start();
         if (this.mcp && seat.useMcp) {
@@ -707,7 +725,8 @@ export class Room {
           // With strict MCP config Claude won't load even its own servers.
           // Explicitly pass the ones the human chose to share through Room.
           const includeOwn = this.opts.claudeStartup?.roomMcpOnly && info.agentName === CLAUDE_ACP;
-          seat.useMcp(this.mcp.endpoint(config.name), (this.opts.shareMcp ?? []).filter(e => includeOwn || e.harness !== mine));
+          const extras = config.profile === "coding" ? this.opts.shareMcp ?? [] : [];
+          seat.useMcp(this.mcp.endpoint(config.name), extras.filter(e => includeOwn || e.harness !== mine));
           this.withTools.add(config.name);
         }
         // A reopened room: reattach to the seat's saved session, or start fresh and replay.
@@ -715,8 +734,12 @@ export class Room {
         const seen = this.state.cursors[config.name];
         let resumed = false;
         if (movedIn.has(config.name)) ui.status(`${config.name}: moving into its desk; starting a fresh session`);
-        else if (saved && seen !== undefined && !saved.startsWith("pending:") && seat.resumeSession) {
+        // An idle seat can already have a real session ID before its first
+        // message cursor. Honor an explicit --session for that unused seat.
+        else if (saved && (seen !== undefined || !config.session) && !saved.startsWith("pending:") && seat.resumeSession) {
           resumed = await seat.resumeSession(saved, cwd);
+          // Its first Room turn still needs the bounded handoff and pins.
+          if (resumed && seen === undefined) this.freshSessions.add(config.name);
           ui.status(resumed ? `${config.name}: resumed session ${saved}` : `${config.name}: could not resume; replaying the transcript`);
         } else if (config.session) {
           // A session from outside the room (last week's work): a fork by default, so the original stays as it was.
@@ -740,7 +763,8 @@ export class Room {
         }
         ui.status(
           `${config.name}: ${info.agentName ?? config.command} ready` +
-            (this.state.modes[config.name] ? `, mode ${this.state.modes[config.name]}` : ""),
+            (this.state.modes[config.name] ? `, mode ${this.state.modes[config.name]}` : "") +
+            `, profile ${config.profile}`,
         );
       }),
     );
@@ -1426,6 +1450,7 @@ export class Room {
       tools: this.withTools.has(name),
       wake: this.state.wake,
       skills: this.withTools.has(name) ? this.sharedSkills.length : 0,
+      topics: this.withTools.has(name) ? topicSummary(this.sharedSkills) : undefined,
     });
     // A resumed seat keeps the instructions its session began with; when the room's have changed since, it gets the new ones.
     // Hashed without the skill count, which moves whenever a skill is installed anywhere.
@@ -2065,7 +2090,7 @@ export class Room {
       status: (seat) => this.status(seat),
       show: (seat, args) => this.show(args),
       diff: (seat, args) => this.diffFor(seat, args.seat ?? seat),
-      skills: (_seat, args) => searchSkills(this.sharedSkills, args.query, 40, args),
+      skills: (_seat, args) => describeSkills(this.sharedSkills, args),
       skill: (_seat, name, source) => readSkill(resolveSkill(this.sharedSkills, name, source)),
       skillMarket: (_seat, args) => {
         const found = this.skillLibrary.market(args);

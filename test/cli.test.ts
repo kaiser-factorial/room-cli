@@ -6,12 +6,43 @@ import { RECIPES, recipeFor } from "../src/seat/cli-recipes.js";
 import { CliSeat } from "../src/seat/cli.js";
 import { personaText } from "../src/preamble.js";
 import { CLAUDE_ROOM_SCOPE, claudeLaunchArgs, claudeSessionMeta } from "../src/seat/claude-startup.js";
+import { codexCatalogSeat } from "../src/seat/codex-startup.js";
 
 let dir: string;
 afterEach(() => dir && rmSync(dir, { recursive: true, force: true }));
 
 describe("cli recipes", () => {
   const turn = { prompt: "hi", cwd: "/w", scratchFile: "/w/last.txt" };
+
+  it("keeps Claude's lean launch options local and the system text fixed", () => {
+    const settings = { skipPlugins: ["example@local"] };
+    for (const profile of ["review", "discussion"] as const) {
+      expect(claudeSessionMeta(settings, profile)).toMatchObject({
+        systemPrompt: { append: CLAUDE_ROOM_SCOPE },
+        claudeCode: { options: { strictMcpConfig: true, extraArgs: { "disable-slash-commands": null }, settings: { enabledPlugins: { "example@local": false } } } },
+      });
+      expect(claudeLaunchArgs({}, ["--strict-mcp-config"], profile)).toEqual(["--append-system-prompt", CLAUDE_ROOM_SCOPE, "--disable-slash-commands"]);
+    }
+    expect(claudeSessionMeta(settings, "coding").claudeCode?.options).not.toHaveProperty("extraArgs");
+  });
+
+  it("suppresses duplicate Codex skills only for lean ACP seats and preserves existing exclusions and model", () => {
+    dir = mkdtempSync(join(tmpdir(), "room-codex-profile-"));
+    writeFileSync(join(dir, "config.toml"), '[[skills.config]]\npath="/disabled"\nenabled=false\n');
+    const env = { CODEX_CONFIG: '{"model":"keep"}', CODEX_HOME: dir };
+    const seat = { name: "test", command: "codex-acp", adapter: "acp", profile: "discussion", env } as const;
+    const skills = ["codex", "claude"].map(harness => ({ harness, name: harness, dir: join(dir, harness), description: "" }));
+    const scoped = codexCatalogSeat(seat, skills, dir);
+    expect(JSON.parse(scoped.env!.CODEX_CONFIG)).toEqual({ model: "keep", skills: { config: [
+      { path: join(dir, "codex", "SKILL.md"), enabled: false }, { path: "/disabled", enabled: false },
+    ] } });
+    expect(env.CODEX_CONFIG).toBe('{"model":"keep"}');
+    expect(codexCatalogSeat(seat, [], dir)).toBe(seat);
+    for (const change of [{ profile: "coding" }, { adapter: "cli" }, { command: "other" }, { env: { CODEX_CONFIG: '{"skills":{}}' } }] as const) {
+      const original = { ...seat, ...change };
+      expect(codexCatalogSeat(original, skills, dir)).toBe(original);
+    }
+  });
 
   it("keeps scoped Claude filters consistent between ACP and CLI and respects explicit CLI settings", () => {
     const prefs = { skipPlugins: ["example@local"], roomMcpOnly: true, skillDescriptionChars: 120 };

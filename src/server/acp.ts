@@ -28,15 +28,17 @@ import type { PermissionDecider, PermissionRequestView, Seat, SeatConfig, SeatEv
 import { describeError } from "../seat/acp.js";
 import type { ClaudeStartup } from "../seat/claude-startup.js";
 import { SkillLibrary } from "../skill-library.js";
+import type { StartupProfile } from "../profiles.js";
 import type { Entry } from "../transcript.js";
 import { sanitizeForTerminal } from "../ui/repl.js";
 
 export interface AcpServerOptions {
   seats: SeatConfig[];
+  profileOverrides?: Record<string, StartupProfile>;
   /** Resolve the selected seats against the editor's current project roster. */
   resolveSeats?: (cwd: string) => SeatConfig[];
   human: string;
-  /** Skills and MCP servers shared with every seat (see the menu's Skills & MCP). */
+  /** Active skills and MCP servers shared according to startup profile (see the menu's Skills & MCP). */
   skills?: Skill[];
   skillLibrary?: SkillLibrary;
   shareMcp?: McpServerEntry[];
@@ -78,7 +80,9 @@ const COMMANDS: acp.AvailableCommand[] = [
   })),
   { name: "re", description: "Reply to a post by ID, addressing its original author", input: { hint: "ID TEXT" } },
   { name: "next", description: "Another round with no new message" },
-  { name: "seats", description: "Seats, their modes and sessions, and what is queued" },
+  { name: "seats", description: "Seat profiles, session modes and queued turns" },
+  { name: "skills", description: "Browse active skills by topic or search", input: { hint: "[query] [--path topic] [--harness name]" } },
+  { name: "skill", description: "Read an active skill", input: { hint: "<name|id> [--source source]" } },
   { name: "parallel", description: "Every seat answers at once; file changes are refused" },
   { name: "sequential", description: "Seats answer one at a time" },
   { name: "role", description: "Give a seat a role from the presets; alone, list them", input: { hint: "<seat> [id|none]" } },
@@ -141,7 +145,7 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
     let room: Room | undefined;
     try {
       const seats = opts.resolveSeats?.(cwd) ?? opts.seats;
-      const skillLibrary = opts.skillLibrary ? await SkillLibrary.open({ ...opts.skillLibrary.where, cwd, enabled: opts.skillLibrary.enabled }) : undefined;
+      const skillLibrary = opts.skillLibrary ? await SkillLibrary.open({ ...opts.skillLibrary.where, cwd, enabled: opts.skillLibrary.enabled, categories: opts.skillLibrary.categories }) : undefined;
       const shareMcp = opts.resolveShareMcp?.(cwd) ?? opts.shareMcp;
       const saved = isNew ? createManagedRoom(cwd, name, process.env, name) : resolveManagedRoom(name);
       if (!saved) throw new Error(`no saved room "${name}"`);
@@ -150,6 +154,7 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
         cwd,
         managed: { id: saved.id },
         seats,
+        profileOverrides: opts.profileOverrides,
         human: opts.human,
         ui,
         git: opts.git,

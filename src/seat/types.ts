@@ -3,7 +3,11 @@
  * to this, never to a harness directly.
  */
 
+import type { StartupProfile } from "../profiles.js";
+
 export interface SeatConfig {
+  /** Startup context, independent of role, mode and tool permission policy. */
+  profile?: StartupProfile;
   /** Display name, also the address used in `@name`. */
   name: string;
   /** Transport. `acp` spawns an ACP agent over stdio; `cli` is the per-turn fallback (phase 2). */

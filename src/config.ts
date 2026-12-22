@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse } from "smol-toml";
 import type { SeatConfig } from "./seat/types.js";
+import { PROFILES, type ProfileSettings, type StartupProfile } from "./profiles.js";
 
 export interface Roster {
   seats: SeatConfig[];
@@ -91,6 +92,7 @@ export function parseRoster(text: string, source: string): SeatConfig[] {
       args: optStrArray(s.args, `${source}: seats[${i}].args`),
       env: optStrMap(s.env, `${source}: seats[${i}].env`),
       model: typeof s.model === "string" ? s.model : undefined,
+      profile: parseProfile(s.profile, `${source}: seats[${i}].profile`),
       role: typeof s.role === "string" ? s.role : undefined,
       prompt: typeof s.prompt === "string" ? s.prompt : undefined,
       promptFile: typeof s.promptFile === "string" ? s.promptFile : undefined,
@@ -115,7 +117,7 @@ export function parseRoster(text: string, source: string): SeatConfig[] {
  *   [roles]
  *   grok = "critic"
  */
-export interface RoomFile {
+export interface RoomFile extends ProfileSettings {
   seats?: string[];
   modes?: Record<string, string>;
   roles?: Record<string, string>;
@@ -132,7 +134,7 @@ export function loadRoomFile(path: string): RoomFile {
   } catch (err) {
     throw new ConfigError(`${path}: ${(err as Error).message}`);
   }
-  const out: RoomFile = {};
+  const out: RoomFile = readProfiles(doc, path);
   out.seats = optStrArray(doc.seats, `${path}: seats`);
   out.modes = optStrMap(doc.modes, `${path}: modes`);
   out.roles = optStrMap(doc.roles, `${path}: roles`);
@@ -157,6 +159,7 @@ export function applyRoomFile(seats: SeatConfig[], room: RoomFile): SeatConfig[]
     ...s,
     mode: room.modes?.[s.name] ?? s.mode,
     role: room.roles?.[s.name] ?? s.role,
+    profile: profileFor(room, s.name) ?? s.profile,
     allow: [...(s.allow ?? []), ...(room.policy?.[s.name]?.allow ?? [])],
     ask: [...(s.ask ?? []), ...(room.policy?.[s.name]?.ask ?? [])],
     deny: [...(s.deny ?? []), ...(room.policy?.[s.name]?.deny ?? [])],
@@ -177,6 +180,49 @@ export function pickSeats(roster: Roster, names: string[]): SeatConfig[] {
 }
 
 export class ConfigError extends Error {}
+
+function parseProfile(value: unknown, what: string): StartupProfile | undefined {
+  if (value === undefined) return;
+  if (typeof value === "string" && PROFILES.includes(value as StartupProfile)) return value as StartupProfile;
+  throw new ConfigError(`${what} must be one of ${PROFILES.join(", ")}`);
+}
+
+export function readProfiles(doc: Record<string, unknown>, source: string): ProfileSettings {
+  const profiles = optStrMap(doc.profiles, `${source}: profiles`);
+  return {
+    profile: parseProfile(doc.profile, `${source}: profile`),
+    profiles: profiles && Object.fromEntries(Object.entries(profiles).map(([seat, value]) => {
+      validateSeatName(seat, source);
+      return [seat, parseProfile(value, `${source}: profiles.${seat}`)!];
+    })),
+  };
+}
+
+function profileFor(settings: ProfileSettings, seat: string) {
+  const map = settings.profiles;
+  return (map && Object.hasOwn(map, seat) ? map[seat] : undefined) ?? settings.profile;
+}
+
+/** Explicit launch choices outrank a saved room's choices. Flags beat the room file. */
+export function profileOverrides(seats: SeatConfig[], flags: string[] = [], room: ProfileSettings = {}): Record<string, StartupProfile> {
+  const cli: ProfileSettings = { profiles: Object.create(null) };
+  for (const flag of flags) {
+    const eq = flag.indexOf("=");
+    const profile = parseProfile(flag.slice(eq + 1), `--profile ${flag}`)!;
+    if (eq < 0) cli.profile = profile;
+    else {
+      const name = flag.slice(0, eq);
+      if (!seats.some(s => s.name === name)) throw new ConfigError(`--profile: no seat "${name}" in this room`);
+      cli.profiles![name] = profile;
+    }
+  }
+  const overrides: Record<string, StartupProfile> = Object.create(null);
+  for (const { name } of seats) {
+    const profile = profileFor(cli, name) ?? profileFor(room, name);
+    if (profile) overrides[name] = profile;
+  }
+  return overrides;
+}
 
 /** Seat names are addresses (`@name`) and transcript labels, so they are restricted. */
 export function validateSeatName(name: string, source = "roster"): void {

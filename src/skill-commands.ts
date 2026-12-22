@@ -1,3 +1,4 @@
+import { skillBranch, validTopic } from "./skill-tree.js";
 import type { Room } from "./room.js";
 import { filterSkills, originsOf, readSkill, resolveSkill, skillLabel, type Skill, type SkillFilter } from "./skills.js";
 export type CommandOutput = (line: string, style?: {
@@ -24,14 +25,18 @@ export function parseSkillArguments(args: string[]): {
       sources = true;
       continue;
     }
-    if (["--harness", "--marketplace", "--source", "--offset"].includes(a)) {
+    if (["--harness", "--marketplace", "--source", "--offset", "--path"].includes(a)) {
       const value = args[++i];
       if (!value || value.startsWith("--"))
         throw new Error(`${a} needs a value`);
       if (a === "--source")
         source = value;
+      else if (a === "--path") {
+        if (!validTopic(value)) throw new Error("--path needs a topic such as engineering/testing");
+        filter.path = value;
+      }
       else if (a === "--offset") {
-        if (!/^\d+$/.test(value))
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
           throw new Error("--offset needs a nonnegative integer");
         filter.offset = Number(value);
       }
@@ -63,6 +68,7 @@ export function printSkills(all: Skill[], matches: Skill[], active: Skill[], out
 export async function runSkillCommand(room: Room, cmd: string, args: string[], out: CommandOutput): Promise<void> {
   try {
     const a = parseSkillArguments(args), lib = room.skillLibrary;
+    if (a.filter.path && cmd !== "/skills") throw new Error("--path is for /skills only");
     if (cmd === "/skill-market") {
       if (a.refresh)
         for (const line of await lib.refresh(a.filter, line => room.opts.ui.status(line)))
@@ -133,8 +139,16 @@ export async function runSkillCommand(room: Room, cmd: string, args: string[], o
       for (const line of readSkill(s).split("\n"))
         out(line);
     }
-    else
-      printSkills(lib.active, filterSkills(lib.active, { ...a.filter, query: a.rest.join(" ") }), lib.active, out, a.filter.offset);
+    else {
+      const { rows, count } = skillBranch(lib.active, { ...a.filter, query: a.rest.join(" ") });
+      const offset = a.filter.offset ?? 0;
+      out(`${count} active skill${count === 1 ? "" : "s"} · ${a.filter.path ?? "all topics"}`);
+      for (const row of rows.slice(offset, offset + 8)) {
+        if ("path" in row) out(`/skills --path ${row.path} (${row.count})`);
+        else out(`${skillLabel(row.skill, lib.active)} · ${row.skill.description.slice(0, 100)} · /skill ${row.skill.id ?? row.skill.name}`);
+      }
+      if (offset + 8 < rows.length) out(`More results · repeat with --offset ${offset + 8}`);
+    }
     for (const warning of lib.warnings)
       out(warning, { dim: true });
   }

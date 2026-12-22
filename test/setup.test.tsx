@@ -29,6 +29,15 @@ afterEach(() => {
 });
 
 describe("settings and secrets", () => {
+  it("round trips room and seat profiles and local skill categories", () => {
+    const env = { ROOM_CONFIG_DIR: tmp("profile") };
+    const preferences = { profile: "discussion", profiles: { claude: "review" }, skillCategories: { "demo-test": "game/input" } } as const;
+    const path = saveSettings(preferences, env);
+    expect(loadSettings(env)).toMatchObject(preferences);
+    writeFileSync(path, '[skillCategories]\ndemo = "../private"');
+    expect(() => loadSettings(env)).toThrow(/skillCategories/);
+  });
+
   it("keeps Claude startup preferences local to Room and requires exact plugin IDs", () => {
     const env = { ROOM_CONFIG_DIR: tmp("cfg") } as NodeJS.ProcessEnv;
     const claudeStartup = { skipPlugins: ["example@local"], roomMcpOnly: true, skillDescriptionChars: 120 };
@@ -243,6 +252,56 @@ describe("desks share the main checkout's ignored deps", () => {
 });
 
 describe("sharing skills and MCP servers with every seat", () => {
+  it("offers tools by seat token, keeps profiles across resumes, and lets launch choices override them", async () => {
+    const cwd = tmp("profiles");
+    const fakes = new Map<string, ToolSeat>();
+    const seats = ["writer", "reader", "speaker"].map(name => ({ name, adapter: "acp" as const, command: "test" }));
+    const open = async (profileOverrides?: Record<string, "review" | "discussion" | "coding">) => {
+      const room = await Room.open({
+        name: "profiles", cwd, seats, human: "Operator", git: false, profileOverrides,
+        ui: { seatEvent() {}, askHuman: async () => "deny", status() {} },
+        shareMcp: [{ name: "docs", harness: "claude", source: "example", command: "docs" }],
+        makeSeat: c => { const seat = new ToolSeat(c); fakes.set(c.name, seat); return seat as never; },
+      });
+      await room.start();
+      return room;
+    };
+    const request = async (name: string, method: string, params?: object) => {
+      const res = await fetch(fakes.get(name)!.endpoint!.url, {
+        method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return (await res.json()).result;
+    };
+    const list = async (name: string) => (await request(name, "tools/list")).tools.map((t: { name: string }) => t.name);
+    let room = await open({ reader: "review", speaker: "discussion" });
+    try {
+      expect(fakes.get("writer")!.extra).toHaveLength(1);
+      for (const seat of ["reader", "speaker"]) {
+        expect(fakes.get(seat)!.extra).toEqual([]);
+        expect(await list(seat)).toContain("skills");
+        expect(await list(seat)).not.toContain("skill_market");
+        expect((await request(seat, "tools/call", { name: "skill_market", arguments: { seat: "writer" } })).isError).toBe(true);
+      }
+      expect(await list("reader")).toContain("diff");
+      expect(await list("speaker")).not.toContain("diff");
+      expect((await request("speaker", "tools/call", { name: "diff", arguments: { seat: "writer" } })).isError).toBe(true);
+      await room.say("@speaker hello");
+      expect(fakes.get("speaker")!.prompts[0]).toContain("Startup profile · discussion");
+      expect(fakes.get("speaker")!.prompts[0]).not.toMatch(/skill_market|unlanded|worktree/);
+    } finally { await room.stop(); }
+    room = await open();
+    try {
+      expect(room.configOf("speaker").profile).toBe("discussion");
+      expect(await list("reader")).not.toContain("skill_market");
+    } finally { await room.stop(); }
+    room = await open({ speaker: "coding" });
+    try {
+      expect(room.configOf("reader").profile).toBe("review");
+      expect(await list("speaker")).toContain("skill_market");
+      expect(seats[0]).not.toHaveProperty("profile");
+    } finally { await room.stop(); }
+  });
+
   it("keeps explicitly Room-shared Claude servers available with strict MCP config", async () => {
     const config = { name: "reviewer", adapter: "acp" as const, command: "claude-agent-acp" };
     const seat = new ToolSeat(config);
@@ -809,8 +868,8 @@ describe("the menu", () => {
       await tick();
     }
     expect(r.lastFrame()).toMatch(/\[x\] grok\s+role: Critic/);
-    // Down past wake, cap, TUI and Start to Save as default.
-    for (const k of [DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]) {
+    // Down past profile, wake, cap, TUI and Start to Save as default.
+    for (const k of [DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]) {
       r.stdin.write(k);
       await tick();
     }
@@ -890,12 +949,12 @@ describe("the menu", () => {
       r.stdin.write(k);
       await tick();
     }
-    expect(r.lastFrame()).toMatch(/grok\s+role: Critic\s+persona: Original persona/);
-    for (const k of [DOWN, " ", DOWN, " ", RIGHT, "\r", " with care", "\r", DOWN, DOWN, DOWN, DOWN, "\r"]) {
+    expect(r.lastFrame()).toMatch(/grok\s+role: Critic\s+coding\s+persona: Original persona/);
+    for (const k of [DOWN, " ", DOWN, " ", RIGHT, "\t", "\t", "\r", " with care", "\r", DOWN, RIGHT, RIGHT, DOWN, DOWN, DOWN, DOWN, "\r"]) {
       r.stdin.write(k);
       await tick();
     }
-    expect(result).toEqual({ action: "start", settings: { seats: ["grok"], roles: { grok: "builder" }, personas: { grok: "Original persona with care" } } });
+    expect(result).toEqual({ action: "start", settings: { seats: ["grok"], profile: "discussion", profiles: { grok: "review" }, roles: { grok: "builder" }, personas: { grok: "Original persona with care" } } });
     expect(saved).toEqual([]);
     expect(c.settings.seats).toEqual(["claude"]);
     expect(c.settings.roles?.grok).toBe("critic");

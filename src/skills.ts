@@ -16,6 +16,7 @@ export interface SkillOrigin {
 }
 export interface Skill {
   name: string;
+  category?: string;
   description: string;
   harness: string;
   dir: string;
@@ -73,13 +74,16 @@ export function configObject(p: string): any {
 export function frontmatter(text: string): {
   name?: string;
   description?: string;
+  category?: string;
 } {
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
   if (!m)
     return {};
   try {
     const d = yaml(m[1]);
-    return { name: typeof d?.name === "string" ? d.name : undefined, description: typeof d?.description === "string" ? d.description : undefined };
+    const category = d?.metadata?.category ?? d?.category;
+    return { name: typeof d?.name === "string" ? d.name : undefined, description: typeof d?.description === "string" ? d.description : undefined,
+      ...(typeof category === "string" ? { category } : {}) };
   }
   catch {
     return {};
@@ -108,7 +112,7 @@ export function scanSkills(root: string, harness: string, meta: {
     if (!name)
       return;
     const origin: SkillOrigin = { id: `${harness}:${[meta.marketplace, meta.plugin, relative(root, file)].filter((x): x is string => !!x).map(encodeURIComponent).join(":")}:${digest(file).slice(0, 8)}`, name, harness, dir: dirname(file), file, ...meta };
-    out.push({ name, description: plain(fm.description ?? ""), harness, dir: dirname(file), ...(kind === "command" ? { file, kind } : {}), digest: digest(body), origins: [origin] });
+    out.push({ name, category: fm.category, description: plain(fm.description ?? ""), harness, dir: dirname(file), ...(kind === "command" ? { file, kind } : {}), digest: digest(body), origins: [origin] });
   };
   const walk = (dir: string, depth: number) => {
     if (depth > 12 || !isDir(dir))
@@ -151,7 +155,7 @@ export function dedupeSkills(skills: Skill[]): Skill[] {
   }
   return [...by.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id!.localeCompare(b.id!));
 }
-const nameMatches = (s: Skill, n: string) => s.name.toLowerCase() === n.toLowerCase() || originsOf(s).some(o => o.name.toLowerCase() === n.toLowerCase());
+export const nameMatches = (s: Skill, n: string) => s.name.toLowerCase() === n.toLowerCase() || originsOf(s).some(o => o.name.toLowerCase() === n.toLowerCase());
 export function sourceMatches(o: SkillOrigin, source: string): boolean {
   const x = source.toLowerCase();
   return [o.id, o.harness, o.file, `${o.harness}:${o.marketplace ?? ""}`, `${o.harness}:${o.plugin ?? ""}`, `${o.harness}:${o.plugin ?? ""}@${o.marketplace ?? ""}`].some(v => v.toLowerCase() === x);
@@ -205,6 +209,8 @@ export function readSkill(s: Skill, maxFiles = 50): string {
   return [`${s.kind === "command" ? "Command" : "Skill"} ${s.name} (from ${s.harness}), in ${s.dir}:`, `Sources: ${originsOf(s).map(o => `${o.id} → ${o.file}`).join("; ")}`, "", body.toString("utf8").trim(), files.length ? `\nFiles beside it (read them from ${s.dir}):\n${files.map(f => `- ${f}`).join("\n")}` : ""].join("\n");
 }
 export interface SkillFilter {
+  /** Topic labels inside the shared catalog, never a filesystem path. */
+  path?: string;
   query?: string;
   harness?: string;
   marketplace?: string;

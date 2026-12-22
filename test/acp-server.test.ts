@@ -120,6 +120,7 @@ describe("room acp", () => {
     await ed.settle();
     // Startup status lines arrive after the response, once the editor knows the session.
     expect(ed.text(s.sessionId)).toMatch(/\[room\] a: fake-agent ready, mode default/);
+    expect(ed.text(s.sessionId)).toContain("profile coding");
     const cmds = ed.updates.find((u) => u.update.sessionUpdate === "available_commands_update");
     expect(cmds?.sessionId).toBe(s.sessionId);
 
@@ -130,6 +131,7 @@ describe("room acp", () => {
 
     const seats = await ed.prompt(s.sessionId, "/seats");
     expect(seats.text).toMatch(/^```\n {2}room mode: sequential\n {2}a +mode default/);
+    expect(seats.text).toContain("profile coding");
 
     const task = await ed.prompt(s.sessionId, "/assign a check the controls --rev demo");
     expect(task.text).toContain("ASSIGN · a · revision demo");

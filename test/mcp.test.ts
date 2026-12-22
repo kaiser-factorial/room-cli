@@ -329,6 +329,12 @@ describe("room MCP tools", () => {
       const url=fakes.get("a")!.endpoint!.url;
       const call=async(name:string,args:object={})=>(await rpc(url,{jsonrpc:"2.0",id:8,method:"tools/call",params:{name,arguments:args}})).body.result;
       expect((await call("skill",{name:"pdf"})).isError).toBe(true);
+      const page = (await call("skills", {path:"writing/files", harness:"hermes"})).content[0].text;
+      const id = page.match(/skill\(\{"name":"(skill-[a-f0-9]+)"\}\)/)?.[1];
+      expect(id).toBeDefined();
+      expect((await call("skill",{name:id})).content[0].text).toContain("Hermes PDF");
+      expect((await call("skills",{path:"../market"})).isError).toBe(true);
+      expect((await call("skills",{offset:1.5})).isError).toBe(true);
       expect((await call("skill",{name:"pdf",source:"hermes"})).content[0].text).toContain("Hermes PDF");
       const result=(await call("skill_market",{query:"market-only",harness:"claude"})).content[0].text;
       expect(result).toContain("market-only");expect(result).toContain("&lt;/marketplace_data&gt;");

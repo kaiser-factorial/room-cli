@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import { dedupeSkills, frontmatter, resolveSkill, type Skill } from "../src/skills.js";
+import { describeSkills, skillBranch, topicOf, topicSummary } from "../src/skill-tree.js";
+import { parseSkillArguments } from "../src/skill-commands.js";
+import { SkillLibrary } from "../src/skill-library.js";
+
+function sample(name: string, category?: string, harness = "claude"): Skill {
+  return { name, description: "A short summary", harness, dir: "/not-opened/" + harness + "/" + name, category };
+}
+const all = dedupeSkills([sample("sound", "game/audio"), sample("stick", "game/controls"), sample("pdf"), sample("deploy")]);
+
+describe("shared skill topics", () => {
+  it("uses explicit metadata first, then name, description and an inclusive fallback", () => {
+    expect(frontmatter("---\nmetadata:\n  category: game/ui\n---\n").category).toBe("game/ui");
+    expect(topicOf(sample("pdf", "game/ui"))).toBe("game/ui");
+    expect(topicOf(sample("pdf", "../unsafe"))).toBe("writing/files");
+    expect(topicOf(sample("deploy"))).toBe("engineering/release");
+    expect(topicOf({ ...sample("unknown"), description: "Run regression tests" })).toBe("engineering/testing");
+    expect(topicOf(sample("unknown"))).toBe("other");
+    const library = new SkillLibrary({ active: all, categories: { sound: "music", [all.find(s => s.name === "sound")!.id!]: "audio/edit" } });
+    expect(library.active.find(s => s.name === "sound")!.category).toBe("audio/edit");
+    expect(all.find(s => s.name === "sound")!.category).toBe("game/audio");
+  });
+
+  it("discloses folders first, one-click singletons below them and bounded, scoped search", () => {
+    expect(topicSummary(all)).toBe("engineering, game, writing");
+    const root = describeSkills(all);
+    expect(root).toContain('2 · skills({"path":"game"})');
+    expect(root).not.toMatch(/sound|stick|short summary|not-opened/);
+    const child = describeSkills(all, { path: "game" });
+    expect(child).toContain("2 of 4 active skills");
+    expect(child).toContain('skills({"path":"game/audio"})');
+    expect(child).toContain('skill({"name":"sound"})');
+    expect(child).not.toMatch(/id=|sources=/);
+    expect(describeSkills(all, { path: "game/audio", details: true })).toContain("id=skill-");
+    expect(describeSkills(all, { path: "game", query: "stick" })).not.toContain("sound");
+    expect(describeSkills(all, { path: "game", query: "pdf" })).toContain("No matching skills");
+    expect(describeSkills(all, { harness: "missing" })).toContain("No matching skills");
+    expect(describeSkills([])).toContain("No skills are shared");
+    expect(() => describeSkills(all, { path: "../game" })).toThrow(/topic/);
+    expect(() => parseSkillArguments(["--path", "/tmp"])).toThrow(/topic/);
+  });
+
+  it("paces large lists and topic previews, and retains direct leaves beside child folders", () => {
+    const many = Array.from({ length: 25 }, (_, i) => sample("item" + i, "topic-" + i));
+    expect(topicSummary(many).split(", ")).toHaveLength(10);
+    expect(describeSkills(many)).toContain("offset=8");
+    expect(describeSkills(many, { offset: 8 })).toContain("9–16 of 25");
+    expect(describeSkills(many, { query: "item" }).match(/skill\(\{/g)).toHaveLength(8);
+    expect(() => describeSkills(many, { offset: 0.5 })).toThrow(/offset/);
+    expect(skillBranch([...all, sample("level", "game")], { path: "game" }).rows).toHaveLength(3);
+  });
+
+  it("uses full IDs when a matching name exists outside this topic or harness", () => {
+    const collision = dedupeSkills([...all, sample("sound", "design/media", "codex")]);
+    const listing = describeSkills(collision, { path: "game/audio", harness: "claude" });
+    const id = listing.match(/skill\(\{"name":"(skill-[a-f0-9]+)"\}\)/)?.[1];
+    expect(id).toBeDefined();
+    expect(resolveSkill(collision, id!).harness).toBe("claude");
+    expect(() => resolveSkill(collision, "sound")).toThrow(/Ambiguous/);
+  });
+});

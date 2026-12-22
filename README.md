@@ -60,9 +60,10 @@ and pnpm does not run it anyway; the room points it at your own `agy`.
 - **Start room** opens three choices: **Start default**, **Start last room
   setup**, or **Configure room**. Default and last setup show their seats.
   Both start a new conversation; use Past rooms to resume an existing one.
-- **Configure room**, inside Start room, shows the full roster: your name;
-  who joins (space); each seat's role (←→, the web app's presets) and persona
-  (enter); what an untagged message wakes; the wake cap; TUI or REPL.
+- **Configure room**, inside Start room, shows your name and roster. On a
+  seat, press Space to toggle it, ←→ for its role, Tab for its startup profile
+  and Enter for its persona. Choose the default startup profile, wake policy,
+  wake cap and terminal style below the seats.
   **Start room** uses these choices for this room. **Save as default** also
   makes them your defaults. Back or Esc discards changes you haven't saved.
 - **Past rooms** lists managed conversations and MCP-hosted shared rooms from
@@ -81,10 +82,63 @@ uses your defaults; flags still override them.
 
 The last setup is saved separately in `~/.config/room/last-room.toml` when
 a room finishes starting through the menu or `room start` / `room resume`.
-It keeps the selected seats, roles, personas, and menu preferences without
+It keeps the selected seats, profiles, roles, personas, and menu preferences without
 changing your defaults. It appears after the first launch with this version;
 older transcripts do not contain a complete setup snapshot. On first use,
 choose Start room → Configure room to select your seats.
+
+### Startup profiles
+
+Start every native seat with the same profile or mix them in one room.
+For example, let Claude review work while Codex implements it.
+
+```sh
+room start claude codex --profile coding --profile claude=review
+room start claude codex --profile discussion --hybrid
+room resume <room-id> --profile codex=review
+```
+
+| Profile | First-turn guidance | Room tools on connected seats |
+| --- | --- | --- |
+| `coding` (default) | Normal workspace, desk and landing instructions | Coordination, active skills, diffs, marketplace search and selected extra MCP servers |
+| `review` | Inspect the requested revision, report evidence and leave files unchanged | Coordination, active skills and diffs |
+| `discussion` | Talk first and ask before taking action | Coordination and active skills |
+
+In **Start room → Configure room**, use ←→ on **Default startup profile**.
+Tab on a seat cycles between inheritance and the three profiles. A star
+marks a seat override, including a profile pinned in the roster. Use `/seats`
+to check the running room. Choose a different profile at the next launch.
+
+`--profile` is repeatable on `start`, `resume` and `acp`. A seat-specific
+flag wins over the general flag regardless of order. To save defaults in
+`~/.config/room/config.toml` or pin choices in a `--room-file`, put the
+general choice before the first TOML table.
+
+```toml
+profile = "discussion"
+
+[profiles]
+claude = "review"
+codex = "coding"
+```
+
+From highest to lowest priority, Room checks flags, the room file, the
+saved room on resume, your per-seat defaults, `profile` on the roster's
+`[[seats]]` entry, your general default and finally `coding`. Profiles stay
+with the managed conversation. An existing chat joining via MCP or SSH
+keeps its own harness configuration.
+
+Profiles guide the seat and limit which tools Room supplies. Harness
+permissions, mode, Room policy, Git and worktree settings still apply.
+Choose those separately to enforce read-only access. Resuming a session
+can retain previously seen instructions and tools in its history.
+
+For `review` and `discussion`, Room asks managed Claude launches to use
+strict MCP configuration and disable native skills and slash commands.
+For `codex-acp`, Room requests session-only exclusions for duplicate Codex
+and shared skills available through Room. It preserves explicit
+`CODEX_CONFIG` skill overrides. Other adapters may still list their own
+skills and servers. These settings leave standalone harnesses unchanged.
 
 ### Shared skills and MCP servers
 
@@ -108,7 +162,9 @@ of selecting the first match. Supporting scripts are not collapsed or deleted.
 The human can manage skills during a room:
 
 ```text
-/skills pdf                              # active Room skills
+/skills                                 # browse topics
+/skills --path engineering/testing       # go to a topic
+/skills pdf                              # search all active Room skills
 /skill pdf --source hermes               # read a particular source
 /skill-import                            # native/Room alignment by harness
 /skill-import claude                     # refresh only Claude's active skills
@@ -122,14 +178,27 @@ The human can manage skills during a room:
 /skill-market add pdf --source hermes     # names also work when unambiguous
 ```
 
-In the TUI, `/skills` opens a compact browser. Type to search, use **↑↓** (or
-**PgUp/PgDn**) to move through the list, and press **Enter** to read the
-selected skill's instructions. The instructions scroll in the same window;
-**Esc** returns to the list, then closes it. This reads a skill without
-activating or importing it. In the streaming REPL, `/skills` shows six entries
-at a time: type a search, use `n`/`p` for pages, enter a shown number to read
-its instructions, and `q` to return or close. `room start --tui` gives the
-arrow-key browser.
+In the TUI use `/skills`, or open **Skills & MCP → Browse skills** from
+the menu. Type to search within a topic, move with **↑↓** or **PgUp/PgDn**,
+and press **Enter** to open a folder or read one set of instructions.
+**Esc** goes up a level, then closes the browser. In the streaming REPL,
+enter a number to open an item, `n`/`p` to page, `b` to go up and `q` to
+return from instructions or close the catalog. Browsing never imports a
+skill or runs its instructions.
+
+Room groups active skills by their `metadata.category` or `category`
+front matter, then by name and description. Unmatched skills appear in
+`other`. For your own categories, add a table to `~/.config/room/config.toml`.
+Use one to three lowercase path segments of letters, digits and hyphens,
+up to 40 characters each. An exact content ID wins over a name, which wins
+over the skill's metadata. No changes to installed skill files are needed.
+
+```toml
+[skillCategories]
+"game-assets" = "game/art"
+"threejs-frame-conventions" = "game/graphics"
+"data-qa" = "data/quality"
+```
 
 Use `--offset 20` for the next `/skill-market` result page. Marketplace
 results show provenance in dim text; **✓** means those instruction bytes are
@@ -138,12 +207,17 @@ against Room's current catalog.
 Every add/import deduplicates automatically. `add <package-id>` also works when
 the package has exactly one skill; otherwise it lists the skills for selection.
 
-Agents get `skills({query, harness?, marketplace?, offset?})`,
-`skill({name, source?})` (name or exact content ID), and the read-only
-`skill_market({query, harness?, marketplace?, offset?})`. The preamble advertises
-the tools and a count, not every skill's full instructions. Marketplace results
-are catalog data; a human command activates a skill. Basic CLI seats without a
-Room MCP connection do not receive these tools.
+Native seats with Room MCP get a count and up to ten topic names at startup.
+`skills({})` shows up to eight entries per page. Follow a returned path with
+`skills({"path":"game"})` or search directly with `skills({"query":"assets"})`.
+Search respects `path`, `harness` and `marketplace`. Use `offset` for the
+next page and `details: true` for full IDs and source selectors. The catalog
+suggests a `skill({name, source?})` call using a unique name or exact ID.
+When all matches share one topic the browser skips straight to the results.
+
+Coding seats also get read-only `skill_market` search. A human command
+activates a marketplace skill. Basic CLI seats without a Room MCP
+connection do not receive these tools.
 
 Marketplace search uses locally available catalogs from configured harness
 marketplaces, including cached cross-harness catalogs. `--refresh` fetches Git
@@ -162,8 +236,9 @@ and withheld until explicitly imported again. Native active skills are rediscove
 when opening a room and refreshed per harness with `/skill-import`. No native
 skill files are deleted, renamed, or rewritten.
 
-**MCP servers** are separate: the servers you tick in Skills & MCP are handed to
-every seat at session start except the harness that already has that server.
+In **Skills & MCP**, selected extra servers go to coding seats that support
+Room MCP. Room skips servers already supplied by that harness, except when
+Claude's strict MCP configuration requires passing them explicitly.
 
 ### A check before landing
 

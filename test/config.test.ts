@@ -1,8 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { ConfigError, defaultRoster, parseRoster, pickSeats } from "../src/config.js";
+import { applyRoomFile, ConfigError, defaultRoster, parseRoster, pickSeats, profileOverrides, readProfiles } from "../src/config.js";
+import { defaultProfile } from "../src/profiles.js";
 import { EXIT, worst } from "../src/exit-codes.js";
 
 describe("parseRoster", () => {
+  it("validates startup choices and prioritizes specific seats within each layer", () => {
+    const seats = parseRoster('[[seats]]\nname="a"\ncommand="x"\nprofile="review"\n[[seats]]\nname="b"\ncommand="x"', "test");
+    expect(defaultProfile(seats[0], { profile: "discussion" })).toBe("review");
+    expect(defaultProfile(seats[1], {})).toBe("coding");
+    expect(defaultProfile(seats[0], { profiles: { a: "discussion" } })).toBe("discussion");
+    const file = readProfiles({ profile: "discussion", profiles: { b: "coding" } }, "test");
+    expect(applyRoomFile(seats, file).map(s => s.profile)).toEqual(["discussion", "coding"]);
+    expect(profileOverrides(seats, ["a=review"], file)).toEqual({ a: "review", b: "coding" });
+    expect(profileOverrides(seats, ["a=discussion", "review"], file)).toEqual({ a: "discussion", b: "review" });
+    expect(() => profileOverrides(seats, ["c=review"])).toThrow(/no seat/);
+    expect(() => profileOverrides(seats, ["a=oops"])).toThrow(/coding, review, discussion/);
+    expect(() => readProfiles({ profiles: { a: "typo" } }, "test")).toThrow(/profiles.a/);
+    expect(() => parseRoster('[[seats]]\nname="a"\ncommand="x"\nprofile=1', "test")).toThrow(/profile/);
+  });
+
   it("parses seats with args and env", () => {
     const seats = parseRoster(
       `[[seats]]

@@ -11,10 +11,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse, stringify } from "smol-toml";
 import type { WakeMode } from "./coordination/wake.js";
-import { ConfigError } from "./config.js";
+import { ConfigError, readProfiles } from "./config.js";
+import { validTopic } from "./skill-tree.js";
+import type { ProfileSettings } from "./profiles.js";
 import type { ClaudeStartup } from "./seat/claude-startup.js";
 
-export interface Settings {
+export interface Settings extends ProfileSettings {
   /** Per-launch defaults for Claude seats managed by Room on this machine. */
   claudeStartup?: ClaudeStartup;
   /** Your name in the transcript. */
@@ -33,7 +35,9 @@ export interface Settings {
   tui?: boolean;
   /** Offer every seat the active skills found in native harnesses (the room's `skills` tool). Default on. */
   shareSkills?: boolean;
-  /** MCP servers (by name, from any harness's config) to hand to every seat. */
+  /** Local topic overrides by exact content id or name. */
+  skillCategories?: Record<string, string>;
+  /** MCP servers (by name, from any harness's config) for coding seats. */
   shareMcp?: string[];
   /** Ignored paths a desk borrows from the main checkout by link (names, * allowed). [] turns it off. */
   deskLinks?: string[];
@@ -75,7 +79,14 @@ function readSettings(path: string): Settings {
     v && typeof v === "object" && !Array.isArray(v)
       ? Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "string")) as Record<string, string>
       : undefined;
+  const categories = doc.skillCategories;
+  if (categories !== undefined && (!categories || typeof categories !== "object" || Array.isArray(categories)
+    || !Object.values(categories).every(validTopic))) {
+    throw new ConfigError(`${path}: [skillCategories] needs topic paths such as engineering/testing`);
+  }
   return {
+    ...readProfiles(doc, path),
+    skillCategories: map(categories),
     claudeStartup: readClaudeStartup(doc.claudeStartup, path),
     human: str(doc.human),
     seats: strs(doc.seats),

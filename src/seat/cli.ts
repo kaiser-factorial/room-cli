@@ -63,7 +63,7 @@ export class CliSeat implements Seat {
       // The prompt is a positional argument in every recipe; never let it read as a flag.
       prompt: text.startsWith("-") ? ` ${text}` : text,
       sessionId: this.sid,
-      launchArgs: this.recipe.id === "claude" && this.claudeStartup ? claudeLaunchArgs(this.claudeStartup, this.config.args) : [],
+      launchArgs: this.recipe.id === "claude" && this.claudeStartup ? claudeLaunchArgs(this.claudeStartup, this.config.args, this.config.profile) : [],
       cwd: this.cwd,
       scratchFile: join(this.scratchDir, `turn-${this.turns}.txt`),
     };

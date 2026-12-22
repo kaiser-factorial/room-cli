@@ -10,7 +10,8 @@
 import { Box, Text, useApp, useInput } from "ink";
 import TextInput from "ink-text-input";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { skillLabel, originsOf } from "../../skills.js";
+import { defaultProfile, PROFILES, type StartupProfile } from "../../profiles.js";
+import { SkillPicker } from "../tui/skill-picker.js";
 import type { McpServerEntry, Skill } from "../../discover.js";
 import { humanBytes } from "../../history.js";
 import { DEFAULT_MODERATOR_MODEL } from "../../moderator.js";
@@ -110,6 +111,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   const [picked, setPicked] = useState<PastRoomSummary | undefined>();
   const [resumeDraft, setResumeDraft] = useState<{ id: string; cwd: string; missing: string[]; seats: string[]; roster: SeatConfig[]; hybrid?: boolean }>();
   const [scroll, setScroll] = useState(0);
+  const [browsing, setBrowsing] = useState(false);
 
   const finish = (r: MenuResult) => {
     onDone(r);
@@ -180,6 +182,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     enter?: () => void;
     space?: () => void;
     cycle?: (dir: 1 | -1) => void;
+    tab?: () => void;
     hint?: string;
   }
   let title = "";
@@ -212,7 +215,8 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     ];
   } else if (screen === "configure") {
     title = "Configure room";
-    body = <Text dimColor>Pick seats, roles, and personas for this room. Save as default to reuse this setup by default.</Text>;
+    body = <Text dimColor>Tab on a seat sets its startup profile. * marks a seat override.</Text>;
+    const cycleDefault = (d: number) => edit({ profile: PROFILES[(PROFILES.indexOf(draft.profile ?? "coding") + d + PROFILES.length) % PROFILES.length] });
     rows = [
       {
         label: `Your name: ${draft.human ?? "Corina"}`,
@@ -222,14 +226,26 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         const on = inRoom.includes(s.name);
         const role = draft.roles?.[s.name] ?? s.role ?? "";
         const persona = draft.personas?.[s.name];
+        const override = Object.hasOwn(draft.profiles ?? {}, s.name) ? draft.profiles?.[s.name] : undefined;
+        const profile = defaultProfile(s, draft);
         return {
           label: (
             <Text>
               <Text color={on ? "green" : "gray"}>{on ? "[x]" : "[ ]"}</Text>
-              {` ${s.name.padEnd(8)} role: ${(ctx.roles.find((r) => r.id === role)?.label ?? "none").padEnd(14)} persona: ${persona ? truncate(persona, 30) : "none"}`}
+              {` ${s.name.padEnd(8)} role: ${(ctx.roles.find((r) => r.id === role)?.label ?? "none").padEnd(12)} `}
+              <Text color="cyan">{(profile + (override || s.profile ? "*" : "")).padEnd(11)}</Text>
+              {` persona: ${persona ? truncate(persona, 22) : "none"}`}
             </Text>
           ),
-          hint: "space: in or out · ←→ role · enter: persona",
+          hint: "space in/out · ←→ role · tab profile · enter persona",
+          tab: () => {
+            const choices: (StartupProfile | undefined)[] = [undefined, ...PROFILES];
+            const next = choices[(choices.indexOf(override) + 1) % choices.length];
+            const profiles = { ...draft.profiles };
+            if (next) profiles[s.name] = next;
+            else delete profiles[s.name];
+            edit({ profiles });
+          },
           space: () => edit({ seats: on ? inRoom.filter((x) => x !== s.name) : ctx.roster.map((r) => r.name).filter((n) => n === s.name || inRoom.includes(n)) }),
           cycle: (d) => {
             const next = roleIds[(roleIds.indexOf(role) + d + roleIds.length) % roleIds.length];
@@ -251,6 +267,12 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
             }),
         };
       }),
+      {
+        label: `Default startup profile: ${draft.profile ?? "coding"}`,
+        hint: "←→ coding, review or discussion · applies to seats without an override",
+        cycle: cycleDefault,
+        enter: () => cycleDefault(1),
+      },
       {
         label: `Untagged messages wake: ${untaggedAudience(draft.wake)}`,
         hint: "←→ or enter",
@@ -334,7 +356,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         space: () => update({ shareSkills: !share }),
         enter: () => update({ shareSkills: !share }),
       },
-      ...ctx.skills.map((k): Row => ({ label: <Text dimColor={!share}>{`  ${share ? "✓" : "○"} ${skillLabel(k, ctx.skills)} · ${truncate(k.description, 60)}`}<Text dimColor>{`  from ${[...new Set(originsOf(k).map(o => o.harness))].join(", ")}`}</Text></Text>, hint: originsOf(k).map(o => o.file).join(" · ") })),
+      { label: `Browse skills (${ctx.skills.length})`, hint: "enter to explore by topic or search", enter: () => setBrowsing(true) },
       ...ctx.mcp.map((m): Row => {
         const on = shared.has(m.name);
         return {
@@ -344,7 +366,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
               {` mcp ${m.name.padEnd(20)} ${m.harness.padEnd(7)} ${truncate(m.url ?? [m.command, ...(m.args ?? [])].join(" "), 50)}`}
             </Text>
           ),
-          hint: "space: hand this server to every seat (not back to its own harness)",
+          hint: "space to share this server with coding seats",
           space: () => update({ shareMcp: on ? [...shared].filter((x) => x !== m.name) : [...shared, m.name] }),
         };
       }),
@@ -459,6 +481,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   const top = Math.max(0, Math.min(scroll, viewLines.length - page));
 
   useInput((input, k) => {
+    if (browsing) return;
     if (editing) {
       if (k.escape) setEditing(undefined);
       return;
@@ -474,6 +497,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     if (k.upArrow) setCursor((c) => (c - 1 + rows.length) % rows.length);
     else if (k.downArrow) setCursor((c) => (c + 1) % rows.length);
     else if (k.return) rows[cursor]?.enter?.();
+    else if (k.tab) rows[cursor]?.tab?.();
     else if (input === " ") (rows[cursor]?.space ?? rows[cursor]?.enter)?.();
     else if (k.leftArrow) rows[cursor]?.cycle?.(-1);
     else if (k.rightArrow) rows[cursor]?.cycle?.(1);
@@ -481,6 +505,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     else if (input === "q" && screen === "home") finish({ action: "quit" });
   });
 
+  if (browsing) return <SkillPicker skills={ctx.skills} filter={{}} onClose={() => setBrowsing(false)} />;
   if (screen === "view" && picked) {
     return (
       <Box flexDirection="column">

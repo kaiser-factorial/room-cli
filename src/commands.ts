@@ -36,7 +36,7 @@ export const COORDINATION_COMMANDS: SlashCommand[] = [
 export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/parallel", description: "All queued seats answer at once" },
   { name: "/sequential", description: "Seats answer in turn" },
-  { name: "/seats", description: "Seats, session modes, and what is queued" },
+  { name: "/seats", description: "Seat profiles, session modes and queued turns" },
   ...COORDINATION_COMMANDS,
   { name: "/role", args: "<seat> [id|none]", description: "Show roles, or give a seat a role (/role alone lists them)" },
   { name: "/pin", args: "[add <text>|list|remove <id>]", aliases: ["/pins"], description: "Keep human notes in the handoff to future sessions" },
@@ -58,7 +58,7 @@ export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/stop", args: "<seat>", description: "Cancel a seat's background work" },
   { name: "/perm", args: "<seat> [allow|ask|deny <pattern>]", description: "Show a seat's policy or add a rule" },
   { name: "/unperm", args: "<seat> <pattern>", description: "Remove a permission rule" },
-  { name: "/skills", args: "[query] [--harness name]", description: "Search active Room skills and see their sources" },
+  { name: "/skills", args: "[query] [--path topic] [--harness name]", description: "Browse active skills by topic or search" },
   { name: "/skill", args: "<name|id> [--source source]", description: "Read a skill; select a source when names overlap" },
   { name: "/skill-market", args: "[query|add name] [--harness name]", description: "Search marketplaces; --sources, --marketplace, --refresh" },
   { name: "/skill-import", args: "[harness]", description: "Import active native skills; check alignment with Room" },
@@ -219,7 +219,7 @@ export async function runCommand(room: Room, text: string, out: CommandOutput, o
           (ahead ? `  (${ahead} commit${ahead === 1 ? "" : "s"} not landed)` : "") +
           (room.background.has(name) ? "  (background)" : "");
         const u = room.usageOf(name);
-        out(`  ${name.padEnd(8)} mode ${mode.padEnd(12)} session ${room.state.sessions[name] ?? "-"}${u ? `  context ${contextLine(u)}` : ""}${benched}`);
+        out(`  ${name.padEnd(8)} mode ${mode.padEnd(12)} session ${room.state.sessions[name] ?? "-"}  profile ${room.configOf(name).profile}${u ? `  context ${contextLine(u)}` : ""}${benched}`);
       }
       if (room.queued.length) out(`  next: ${room.queued.join(" → ")}`);
       out(`  wake ${room.wakeSummary} · seat-to-seat cap ${room.cap ?? "off"} · moderator ${room.moderator?.label ?? "off"}`);
