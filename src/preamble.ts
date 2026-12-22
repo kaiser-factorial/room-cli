@@ -73,9 +73,12 @@ export const ROOM_SCOPE = [
 
 function workspace(o: PreambleOptions): string {
   if (o.seat.profile === "discussion") return "";
-  if (o.seat.profile === "review") return o.desk
-    ? `Your desk is ${o.desk.path} on ${o.desk.branch}. Confirm the revision under review. Do not change branches or other worktrees.`
-    : "This is a shared working directory. Confirm the revision under review.";
+  if (o.seat.profile === "review") {
+    const location = o.desk
+      ? `Your desk is ${o.desk.path} on ${o.desk.branch}. Do not change branches or other worktrees.`
+      : "This is a shared working directory.";
+    return `${location} For code reviews, confirm the revision only when authorized.`;
+  }
   if (!o.branch) return "You share a working directory. Other seats see your edits directly.";
   if (!o.desk) return `You share branch ${o.branch}. Room commits changes after each turn. Do not commit, branch, stash or create worktrees yourself.`;
   return [
@@ -105,7 +108,7 @@ function coordination(o: PreambleOptions): string {
     grok ? "Call via `use_tool` (`search_tool` if needed)." : "Use tool search if deferred.",
   ].filter(Boolean).join("\n") : "";
   if (o.seat.profile === "discussion" || o.seat.profile === "review") return [
-    `MCP (${server}) · automatic wakes, \`coordinate\` for handoffs, \`status\` for open work.`,
+    `Optional MCP tools (${server}) · \`coordinate\` for handoffs, \`status\` for open work.`,
     o.seat.profile === "review" ? "`diff` shows unlanded changes on request." : "",
     skills,
   ].filter(Boolean).join("\n");
@@ -125,13 +128,13 @@ export function buildPreamble(o: PreambleOptions): string {
   return [
     `You are ${o.seat.name}, one seat in a room hosted by ${o.human} (human).\n[room]: ROOM INSTRUCTIONS\n${ROOM_SCOPE}`,
     o.seat.profile === "discussion" ? "Startup profile · discussion. Ask before file access or action unless the human explicitly requested it."
-      : o.seat.profile === "review" ? "Startup profile · review. Inspect only what the human requested. Report findings with evidence and gaps. Leave files unchanged."
+      : o.seat.profile === "review" ? "Startup profile · review. Leave files unchanged. For reviews, inspect only what the human requested and report findings, evidence and gaps."
       : "Startup profile · coding. Implement or test only when requested.",
     [
       `[${o.human}] is human, [room] coordinates, others are peers. Reply as yourself. Room posts your final reply.`,
       `Answer an explicit request for a reply. Otherwise, if you have nothing new, reply exactly \`${PASS}\`. Be brief.`,
       `Tag @name on the first or last line only for an answer. Untagged human posts wake ${untaggedAudience(o.wake)}. ${o.wake === "addressed" ? "Broadcasts stay quiet." : "@all addresses the group."}`,
-      "Honor holds, cancellations and replacements. Ack separately from results. Report only your work, locations and exact revision checked.",
+      "Honor holds, cancellations and replacements. Ack separately from results. For code work, report your own changes, locations and exact revision checked.",
     ].join("\n"),
     [
       others.length ? "Other native seats · " + others.join(", ") : "",

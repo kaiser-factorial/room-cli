@@ -57,15 +57,16 @@ and pnpm does not run it anyway; the room points it at your own `agy`.
 
 `room` on its own opens a menu (also `room menu`), with **Start room** first:
 
-- **Start room** opens three choices: **Start default**, **Start last room
-  setup**, or **Configure room**. Default and last setup show their seats.
-  Both start a new conversation; use Past rooms to resume an existing one.
+- **Start room** offers **Start default**, **Start last room setup**,
+  **Configure room** and **Saved teams**. Each starts a new conversation.
+  Use **Past rooms** to resume an existing one.
 - **Configure room**, inside Start room, shows your name and roster. On a
   seat, press Space to toggle it, ←→ for its role, Tab for its startup profile,
   **S** for skill pins and Enter for its persona. Choose the default startup profile, wake policy,
-  wake cap and terminal style below the seats.
+  wake cap, turn order and terminal style below the seats.
   **Start room** uses these choices for this room. **Save as default** also
-  makes them your defaults. Back or Esc discards changes you haven't saved.
+  makes them your defaults. **Save as team** keeps a named lineup without
+  changing the defaults. Back or Esc discards changes you haven't saved.
 - **Past rooms** lists managed conversations and MCP-hosted shared rooms from
   every project. Read either transcript. Resume a managed conversation **here**
   to work in the current project, or choose its last workspace. Reopen a closed
@@ -86,6 +87,68 @@ It keeps the selected seats, profiles, skill pins, roles, personas and menu pref
 changing your defaults. It appears after the first launch with this version;
 older transcripts do not contain a complete setup snapshot. On first use,
 choose Start room → Configure room to select your seats.
+
+### Reusable teams
+
+Use a team to start fresh with the same people and setup in another project.
+There are three ways to capture one in the terminal.
+
+- **In a running room**, type `/team save studio`. This includes changes
+  made with `/role`, `/wake`, `/cap`, `/parallel` and `/sequential`.
+- **From history**, choose **Past rooms → your room → Save as team**.
+  This reads the most recent workspace's native setup, even for an archived
+  room. You can leave the room closed.
+- **Before launch**, choose **Start room → Configure room → Save as team**.
+  **Start room → Saved teams** also offers **Save last setup as team**
+  for the choices at the last launch, before mid-session changes.
+
+Open **Start room → Saved teams → studio** to review or edit the lineup.
+Choose **Start fresh** to launch. Edits apply to that run. Choose **Save as
+team** again to keep a variation or confirm replacing an existing team.
+
+The same actions work from a shell. Each save below creates a separate team.
+
+```sh
+room team save studio --from design-review
+room team save yesterday --last
+room team list
+room team show studio
+room start --team studio
+room start --team studio --wake addressed --hybrid
+room acp --team studio
+room team remove yesterday
+```
+
+Use an ID from **Past rooms** or a unique room name with `--from`. Names
+for teams take 1–64 letters, digits, underscores or hyphens and start with
+a letter or digit. Add `--replace` to a save command to overwrite a team.
+Removing a team leaves its rooms intact.
+
+**What travels with a team** is the ordered list of native seat names,
+role presets, extra persona text entered in Room, startup profiles, skill
+pins, wake policy, wake cap and sequential or parallel turn order. Files
+live in `~/.config/room/teams/<name>.toml` or `$ROOM_CONFIG_DIR/teams`.
+Persona text is stored verbatim. Keep credentials out of it.
+
+The destination roster supplies commands, models, base prompts, prompt
+files and seat permissions. A missing seat blocks launch. In the menu you
+can remove unavailable seats and choose replacements. Your local human
+name, moderator, UI, skills and MCP sharing preferences still apply. Use
+`--team` on its own as the lineup. You can override choices on one launch
+with flags such as `--role grok=critic`, `--profile review`, `--pin-skill`,
+`--wake` and `--cap`.
+
+Each new room gets its own history and sessions. Teams omit chat IDs,
+transcripts, pinned messages, approvals, auto mode, workspaces and hybrid
+bindings. For a hybrid room, save the native seats, then use `--hybrid`
+on launch and have external chats join separately. A hosted room with
+only external participants has no native lineup to save.
+
+New managed rooms remember startup roles and extra personas on resume.
+When older history lacks those choices, Room warns you and leaves them
+blank. Missing profiles use `coding` and missing skill pins start empty.
+If that room was the last one launched, `--last` may still have its startup
+choices.
 
 ### Startup profiles
 

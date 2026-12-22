@@ -5,6 +5,7 @@
  */
 import { runSkillCommand, type CommandOutput } from "./skill-commands.js";
 import { roleList } from "./preamble.js";
+import { saveTeam, teamFromState } from "./teams.js";
 import type { Room, RoundResult } from "./room.js";
 import { coordinationArgs, historyArgs } from "./coordination/commands.js";
 import { render } from "./coordination/history.js";
@@ -37,6 +38,7 @@ export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/parallel", description: "All queued seats answer at once" },
   { name: "/sequential", description: "Seats answer in turn" },
   { name: "/seats", description: "Seat profiles, session modes and queued turns" },
+  { name: "/team", args: "save <name> [--replace]", description: "Save this native lineup and settings for new rooms" },
   ...COORDINATION_COMMANDS,
   { name: "/role", args: "<seat> [id|none]", description: "Show roles, or give a seat a role (/role alone lists them)" },
   { name: "/pin", args: "[add <text>|list|remove <id>]", aliases: ["/pins"], description: "Keep human notes in the handoff to future sessions" },
@@ -117,6 +119,14 @@ export async function runCommand(room: Room, text: string, out: CommandOutput, o
       room.setRoomMode(cmd === "/parallel" ? "parallel" : "sequential");
       out(`  room mode: ${room.mode}${room.mode === "parallel" ? " (file changes refused during rounds)" : ""}`);
       return;
+    }
+    case "/team": {
+      const [action, name, flag] = args;
+      if (action !== "save" || !name || args.length > 3 || (flag && flag !== "--replace"))
+        return out("  usage: /team save <name> [--replace]");
+      try { saveTeam(name, teamFromState(room.state), flag === "--replace"); }
+      catch (err) { return out(`  ${(err as Error).message}`); }
+      return out(`  Saved native team ${name}. Start fresh with room start --team ${name}`);
     }
     case "/role": {
       const [seat, id] = args;
@@ -219,7 +229,7 @@ export async function runCommand(room: Room, text: string, out: CommandOutput, o
           (ahead ? `  (${ahead} commit${ahead === 1 ? "" : "s"} not landed)` : "") +
           (room.background.has(name) ? "  (background)" : "");
         const u = room.usageOf(name);
-        out(`  ${name.padEnd(8)} mode ${mode.padEnd(12)} session ${room.state.sessions[name] ?? "-"}  profile ${room.configOf(name).profile}${u ? `  context ${contextLine(u)}` : ""}${benched}`);
+        out(`  ${name.padEnd(8)} mode ${mode.padEnd(12)} session ${room.state.sessions[name] ?? "-"}  profile ${room.configOf(name).profile}  role ${room.roleOf(name) ?? "none"}${u ? `  context ${contextLine(u)}` : ""}${benched}`);
         const pins = room.configOf(name).skillPins;
         if (pins?.length) out(`    skill pins · ${pins.join(", ")}`);
       }

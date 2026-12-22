@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Room, type RoomUI } from "../src/room.js";
 import { runCommand } from "../src/commands.js";
+import { teamFromRoom } from "../src/teams.js";
 import { fakeCliSeat } from "./fixtures/index.js";
 import { createManagedRoom, listManagedRooms, migrateLegacyRooms, resolveManagedRoom } from "../src/managed-store.js";
 import { archiveManagedRoom, readManagedTranscript } from "../src/history.js";
@@ -283,6 +284,11 @@ describe("global managed conversations", () => {
     const archived = await archiveManagedRoom(record.id);
     expect(archived.kept).toEqual([]);
     expect(existsSync(join(config, "rooms", record.id, "transcript.jsonl.gz"))).toBe(true);
+    const capture = teamFromRoom(record.id);
+    expect(capture.warning).toContain("Older room");
+    expect(capture.team).toMatchObject({ seats: ["a"], roles: { a: "none" }, personas: {}, profiles: { a: "coding" } });
+    expect(JSON.stringify(capture)).not.toContain("legacy conversation");
+    expect(existsSync(join(config, "rooms", record.id, "transcript.jsonl"))).toBe(false);
   });
 
   it("rejects an indexed legacy name that escapes the project's .room directory", () => {

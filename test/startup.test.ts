@@ -78,6 +78,7 @@ describe("native startup by adapter", () => {
       expect(text).not.toContain("mcp__room__skills");
     }
     const noTools = buildPreamble({ ...options, tools: false });
+    expect(noTools).toContain("For code reviews, confirm the revision only when authorized.");
     expect(noTools).toContain("[coordinate]");
     expect(noTools).not.toContain("mcp__");
   });

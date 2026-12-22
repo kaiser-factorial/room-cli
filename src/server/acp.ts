@@ -36,6 +36,8 @@ export interface AcpServerOptions {
   seats: SeatConfig[];
   profileOverrides?: Record<string, StartupProfile>;
   skillPinOverrides?: Record<string, string[]>;
+  personas?: Record<string, string>;
+  explicitRoles?: string[];
   /** Resolve the selected seats against the editor's current project roster. */
   resolveSeats?: (cwd: string) => SeatConfig[];
   human: string;
@@ -82,6 +84,7 @@ const COMMANDS: acp.AvailableCommand[] = [
   { name: "re", description: "Reply to a post by ID, addressing its original author", input: { hint: "ID TEXT" } },
   { name: "next", description: "Another round with no new message" },
   { name: "seats", description: "Seat profiles, session modes and queued turns" },
+  { name: "team", description: "Save this native lineup for fresh rooms", input: { hint: "save <name> [--replace]" } },
   { name: "skills", description: "Browse active skills by topic or search", input: { hint: "[query] [--path topic] [--harness name]" } },
   { name: "skill", description: "Read an active skill", input: { hint: "<name|id> [--source source]" } },
   { name: "parallel", description: "Every seat answers at once; file changes are refused" },
@@ -157,6 +160,8 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
         seats,
         profileOverrides: opts.profileOverrides,
         skillPinOverrides: opts.skillPinOverrides,
+        personas: opts.personas,
+        explicitRoles: opts.explicitRoles,
         human: opts.human,
         ui,
         git: opts.git,

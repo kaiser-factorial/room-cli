@@ -17,6 +17,7 @@ import { applySecrets, loadLastSetup, loadSecrets, loadSettings, maskKey, saveLa
 import { Transcript } from "../src/transcript.js";
 import { Menu, type MenuContext, type MenuResult, type PastRoomSummary } from "../src/ui/menu/menu.js";
 import type { SeatConfig } from "../src/seat/types.js";
+import { teamFromSetup, type Team } from "../src/teams.js";
 
 const dirs: string[] = [];
 const tmp = (label = "x") => {
@@ -840,6 +841,7 @@ describe("the menu", () => {
   ];
   function ctx(over: Partial<MenuContext> = {}) {
     const saved: unknown[] = [];
+    const teams = new Map<string, Team>();
     const keys: Array<string | undefined> = [];
     const c: MenuContext = {
       roster,
@@ -848,6 +850,15 @@ describe("the menu", () => {
         { id: "builder", label: "Builder" },
       ],
       settings: {},
+      teams: {
+        list: () => [...teams.keys()],
+        load: name => teams.get(name)!,
+        save: (name, team, replace) => {
+          if (!replace && teams.has(name)) throw new Error("Already saved");
+          teams.set(name, team);
+        },
+        fromRoom: () => { throw new Error("Unexpected history read"); },
+      },
       firstRun: false,
       skills: [{ name: "pdf", description: "Read PDFs", harness: "claude", dir: "/x" }],
       mcp: [{ name: "linear", harness: "claude", source: "x", command: "npx" }],
@@ -859,11 +870,56 @@ describe("the menu", () => {
       cwd: "/w",
       ...over,
     };
-    return { c, saved, keys };
+    return { c, saved, keys, teams };
   }
   const tick = () => new Promise((r) => setTimeout(r, 30));
   const DOWN = "\u001b[B";
   const RIGHT = "\u001b[C";
+  const UP = "\u001b[A";
+
+  it("saves a team without changing defaults and opens it for review before a new launch", async () => {
+    const { c, saved, teams } = ctx({ settings: { seats: ["grok"], human: "Alex", shareMcp: ["local"] } });
+    let result: MenuResult | undefined;
+    const r = render(<Menu ctx={c} onDone={x => { result = x; }} />);
+    const press = async (...keys: string[]) => {
+      for (const k of keys) { r.stdin.write(k); await tick(); }
+    };
+    await tick();
+    await press("\r", DOWN, DOWN, "\r", DOWN, " ", RIGHT, "\t", UP, UP, UP, "\r", "design", "\r");
+    expect(r.lastFrame()).toContain("Saved team design");
+    expect(teams.get("design")).toMatchObject({ seats: ["grok", "claude"], roles: { claude: "critic" }, profiles: { claude: "coding" } });
+    expect(teams.get("design")).not.toHaveProperty("shareMcp");
+    await press("\r", "design", "\r");
+    expect(r.lastFrame()).toContain("Replace team design?");
+    await press("\u001b", "\u001b", DOWN, DOWN, DOWN, "\r");
+    expect(r.lastFrame()).toContain("design · grok, claude");
+    await press("\r");
+    expect(result).toBeUndefined();
+    expect(r.lastFrame()).toContain("Start fresh with grok, claude");
+    await press("\r");
+    expect(result).toEqual({ action: "start", settings: { ...teams.get("design"), human: "Alex", shareMcp: ["local"] } });
+    expect(saved).toEqual([]);
+    expect(c.settings.seats).toEqual(["grok"]);
+    r.unmount();
+  });
+
+  it("captures the latest setup from Past rooms without opening the transcript or resuming", async () => {
+    const { c, teams } = ctx({ rooms: () => [{ kind: "managed", id: "room-123", name: "main", cwd: "/old-project",
+      latestSeats: ["grok"], seats: ["claude"], updated: new Date(), bytes: 120, archived: true, desks: 0 }] });
+    const team = teamFromSetup({ seats: ["grok"], mode: "parallel", wake: "addressed" }, roster);
+    c.teams.fromRoom = id => {
+      expect(id).toBe("room-123");
+      return { team };
+    };
+    c.transcript = () => { throw new Error("No transcript needed"); };
+    const r = render(<Menu ctx={c} onDone={() => { throw new Error("No launch expected"); }} />);
+    await tick();
+    for (const k of [DOWN, "\r", "\r", UP, UP]) { r.stdin.write(k); await tick(); }
+    expect(r.lastFrame()).toContain("Save as team (grok)");
+    for (const k of ["\r", "archive", "\r"]) { r.stdin.write(k); await tick(); }
+    expect(teams.get("archive")).toEqual(team);
+    r.unmount();
+  });
 
   it("configures pins by seat through the topic tree, including clear and restore", async () => {
     const { c, saved } = ctx({ settings: { seats: ["claude"] }, roster: [{ ...roster[0], skillPins: ["topic:writing"] }, roster[1]] });
@@ -884,7 +940,7 @@ describe("the menu", () => {
     await type("\u001b", "\u001b", "\u001b");
     expect(r.lastFrame()).toContain("pins 3");
     expect(saved).toHaveLength(0);
-    await type(DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, "\r");
+    await type(DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, "\r");
     expect(saved[0]).toMatchObject({ skillPins: { claude: ["topic:writing", "topic:writing/files", "pdf"] } });
     expect(c.roster[0].skillPins).toEqual(["topic:writing"]);
     r.unmount();
@@ -906,8 +962,8 @@ describe("the menu", () => {
       await tick();
     }
     expect(r.lastFrame()).toMatch(/\[x\] grok\s+role: Critic/);
-    // Down past profile, wake, cap, TUI and Start to Save as default.
-    for (const k of [DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]) {
+    // Down past profile, wake, cap, order, TUI and Start to Save as default.
+    for (const k of [DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]) {
       r.stdin.write(k);
       await tick();
     }
@@ -988,7 +1044,7 @@ describe("the menu", () => {
       await tick();
     }
     expect(r.lastFrame()).toMatch(/grok\s+role: Critic\s+coding\s+persona: Original persona/);
-    for (const k of [DOWN, " ", DOWN, " ", RIGHT, "\t", "\t", "\r", " with care", "\r", DOWN, RIGHT, RIGHT, DOWN, DOWN, DOWN, DOWN, "\r"]) {
+    for (const k of [DOWN, " ", DOWN, " ", RIGHT, "\t", "\t", "\r", " with care", "\r", DOWN, RIGHT, RIGHT, DOWN, DOWN, DOWN, DOWN, DOWN, "\r"]) {
       r.stdin.write(k);
       await tick();
     }

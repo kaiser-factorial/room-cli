@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { newRoomName, promptText } from "../src/server/acp.js";
 import { managedTranscriptPath, readManagedRoom } from "../src/managed-store.js";
 import { FAKE_AGENT, TSX } from "./fixtures/index.js";
+import { loadTeam, saveTeam, teamFromSetup } from "../src/teams.js";
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "room.ts");
 
@@ -45,8 +46,8 @@ function roster(state: string): string {
 type Answer = "allow" | "always" | "deny" | "cancelled";
 
 /** The editor side: spawns `room acp`, records updates, answers permissions in order. */
-async function editor(rosterPath: string, args: string[] = []) {
-  const child = spawn(TSX, [BIN, "--roster", rosterPath, "acp", "a", "b", "--wake", "all", ...args], { stdio: ["pipe", "pipe", "pipe"] });
+async function editor(rosterPath: string, args: string[] = [], lineup = ["a", "b", "--wake", "all"]) {
+  const child = spawn(TSX, [BIN, "--roster", rosterPath, "acp", ...lineup, ...args], { stdio: ["pipe", "pipe", "pipe"] });
   procs.push(child);
   let stderr = "";
   child.stderr!.on("data", (c: Buffer) => (stderr += c.toString()));
@@ -106,6 +107,20 @@ async function editor(rosterPath: string, args: string[] = []) {
 }
 
 describe("room acp", () => {
+  it("opens and recaptures a named team through the editor without changing its order", async () => {
+    const team = teamFromSetup({ seats: ["b", "a"], roles: { a: "critic" }, personas: { b: "Find alternatives" },
+      skillPins: { b: ["topic:design"] }, profiles: { a: "review" }, mode: "parallel", wake: "addressed", cap: 1 });
+    saveTeam("panel", team);
+    const ed = await editor(roster(tmp("state")), ["--no-git"], ["--team", "panel"]);
+    try {
+      const s = await ed.agent.request(acp.methods.agent.session.new, { cwd: tmp("cwd"), mcpServers: [] });
+      expect(s.modes?.currentModeId).toBe("parallel");
+      await ed.settle();
+      expect((await ed.prompt(s.sessionId, "/team save copy")).text).toContain("Saved native team copy");
+      expect(loadTeam("copy")).toEqual(team);
+    } finally { await ed.close(); }
+  }, 30_000);
+
   it("opens a room per session, streams each seat as its own paragraph, and lists its commands", async () => {
     const cwd = tmp("cwd");
     const ed = await editor(roster(tmp("state")), ["--no-git"]);

@@ -16,6 +16,7 @@ import { Command } from "commander";
 import { applyRoomFile, ConfigError, loadRoomFile, loadRoster, pickSeats, profileOverrides, skillPinOverrides } from "../src/config.js";
 import { defaultSkillPins } from "../src/skill-pins.js";
 import { defaultProfile } from "../src/profiles.js";
+import { applyTeam, listTeams, loadTeam, removeTeam, saveTeam, teamFromRoom, teamFromSetup, teamFromState } from "../src/teams.js";
 import { runDoctor, type DoctorRow } from "../src/doctor.js";
 import { EXIT } from "../src/exit-codes.js";
 import { Room } from "../src/room.js";
@@ -146,6 +147,7 @@ program
 
 interface StartOptions {
   cwd: string;
+  team?: string;
   hybrid?: boolean;
   hybridAs?: string;
   human?: string;
@@ -229,19 +231,19 @@ function capOpt(v: string | undefined): number | null | undefined {
 
 /** `--role grok=critic`: the named seats' roles, over the roster's and the room file's. */
 function withRoles(seats: SeatConfig[], roles: string[] | undefined): SeatConfig[] {
-  const set = new Map<string, string>();
+  const set = new Map<string, string | undefined>();
   for (const r of roles ?? []) {
     const [seat, role] = r.split("=");
     if (!seat || !role) withConfig(() => { throw new ConfigError(`--role takes seat=role, e.g. grok=critic (got "${r}")`); });
     if (!seats.some((s) => s.name === seat)) withConfig(() => { throw new ConfigError(`--role: no seat "${seat}" in this room`); });
     withConfig(() => {
       try {
-        rolePrompt(role, seat);
+        if (role !== "none") rolePrompt(role, seat);
       } catch (err) {
         throw new ConfigError(`--role: ${(err as Error).message}`);
       }
     });
-    set.set(seat, role);
+    set.set(seat, role === "none" ? undefined : role);
   }
   return seats.map((s) => (set.has(s.name) ? { ...s, role: set.get(s.name) } : s));
 }
@@ -275,6 +277,8 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     cwd,
     managed: managedId ? { id: managedId } : undefined,
     seats,
+    personas: saved.personas,
+    explicitRoles: [...(opts.role ?? []).map(r => r.split("=")[0]), ...Object.keys(file?.roles ?? {})],
     profileOverrides: profiles,
     skillPinOverrides: withConfig(() => skillPinOverrides(lineupSeats, opts.pinSkill, file)),
     human: opts.human ?? saved.human ?? "Corina",
@@ -284,7 +288,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     wake: wakeOpt(opts.wake) ?? saved.wake,
     // `--cap off` is null, a choice, not "unset": only a missing flag falls back to settings.
     cap: opts.cap !== undefined ? capOpt(opts.cap) : saved.cap === "off" ? null : saved.cap,
-    mode: opts.parallel ? ("parallel" as const) : undefined,
+    mode: opts.parallel ? ("parallel" as const) : saved.mode,
     turnTimeoutMs: Number(opts.turnTimeout) * 1000,
     skillLibrary: await SkillLibrary.open({ cwd, enabled: saved.shareSkills !== false, categories: defaults.skillCategories }),
     shareMcp: found.filter((m) => saved.shareMcp?.includes(m.name)),
@@ -303,13 +307,8 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     if (opts.wake !== undefined && base.wake && base.wake !== room.state.wake) room.setWake(base.wake);
     saveLastSetup({
       ...saved,
-      seats: seats.map((s) => s.name),
+      ...teamFromState(room.state),
       human: base.human,
-      roles: Object.fromEntries(seats.filter((s) => s.role).map((s) => [s.name, s.role!])),
-      profiles: Object.fromEntries(seats.map(s => [s.name, room.configOf(s.name).profile ?? "coding"])),
-      skillPins: Object.fromEntries(seats.map(s => [s.name, room.configOf(s.name).skillPins ?? []])),
-      wake: room.state.wake ?? "all",
-      cap: room.state.cap === null ? "off" : (room.state.cap ?? 6),
       moderator,
       tui,
     });
@@ -368,11 +367,15 @@ function settingRoles(seats: SeatConfig[], saved: Settings): string[] {
 
 /** Apply local defaults without mutating the roster. */
 function withSeatDefaults(seats: SeatConfig[], saved: Settings): SeatConfig[] {
-  return seats.map((seat) => {
-    const s = { ...seat, profile: defaultProfile(seat, saved), skillPins: defaultSkillPins(seat, saved) };
-    const p = saved.personas?.[s.name];
-    return p ? { ...s, prompt: [s.prompt, p].filter(Boolean).join("\n\n") } : s;
-  });
+  return seats.map(seat => ({ ...seat, profile: defaultProfile(seat, saved), skillPins: defaultSkillPins(seat, saved) }));
+}
+
+/** A team supplies the lineup and seat preferences only. Keep host settings
+ * and sharing decisions local, and resolve executables in the target roster. */
+function launchTeam(names: string[], opts: Pick<StartOptions, "team" | "roomFile">): Settings | undefined {
+  if (opts.team === undefined) return;
+  if (names.length || opts.roomFile) throw new ConfigError("Choose --team, or a lineup with seat names / --room-file.");
+  return applyTeam(loadSettings(), loadTeam(opts.team));
 }
 
 /** Resume the same conversation in the chosen project, with that project's roster. */
@@ -405,7 +408,7 @@ async function runMenu(): Promise<void> {
       const record = readManagedRoom(r.id);
       const here = record?.episodes.find((episode) => episode.cwd === cwd);
       const projectSeats = here ? Room.savedSeats(here.cwd, record!.name, here.stateDir) : [];
-      return { ...r, seats: projectSeats.length ? projectSeats : r.seats, migrated: !!record?.hosted, kind: "managed" as const };
+      return { ...r, latestSeats: r.seats, seats: projectSeats.length ? projectSeats : r.seats, migrated: !!record?.hosted, kind: "managed" as const };
     }),
     ...(await listVerifiedHubs()).map((h) => ({
       kind: "hosted" as const,
@@ -425,6 +428,7 @@ async function runMenu(): Promise<void> {
     roles: roleList(),
     settings,
     lastSetup: withConfig(() => loadLastSetup()),
+    teams: { list: listTeams, load: loadTeam, save: saveTeam, fromRoom: teamFromRoom },
     firstRun: !hasSettings(),
     openrouterKey: process.env.OPENROUTER_API_KEY || loadSecrets().openrouterApiKey,
     skills: (await SkillLibrary.open({ cwd, categories: settings.skillCategories })).active,
@@ -598,9 +602,47 @@ program
   .description("The menu: start a room with your defaults, past rooms, defaults, moderator, skills and MCP (also: room with no command)")
   .action(runMenu);
 
+const teams = program.command("team").description("Manage reusable native lineups for fresh rooms");
+teams.command("list").description("List saved teams").action(() => {
+  const names = listTeams();
+  if (!names.length) return console.log("No teams yet. Use /team save <name> in a room or room team save <name> --from <room-id>.");
+  for (const name of names) {
+    try { console.log(`${name}  ${loadTeam(name).seats.join(", ")}`); }
+    catch { console.log(`${name}  (unreadable, check room team show ${name})`); }
+  }
+});
+teams.command("show <name>").description("Inspect a team without starting any seats")
+  .action((name: string) => {
+    const t = withConfig(() => loadTeam(name));
+    console.log(`${name} · ${t.mode} · wake ${t.wake} · cap ${t.cap}`);
+    for (const n of t.seats) {
+      console.log(`  ${n} · role ${t.roles[n]} · ${t.profiles[n]} · pins ${t.skillPins[n].join(", ") || "none"}`);
+      if (t.personas[n]) console.log(`    ${sanitizeForTerminal(t.personas[n])}`);
+    }
+  });
+teams.command("save <name>").description("Save the most recent native setup from a managed room or last launch")
+  .option("--from <id>", "capture a managed room by ID or unique name")
+  .option("--last", "use the last launch setup")
+  .option("--replace", "overwrite an existing team with this name")
+  .action((name: string, opts: { from?: string; last?: boolean; replace?: boolean }) => withConfig(() => {
+    if (!!opts.from === !!opts.last) throw new ConfigError("Choose --from <room-id> or --last.");
+    const last = opts.last ? loadLastSetup() : undefined;
+    if (opts.last && !last?.seats?.length) throw new ConfigError("No last setup saved. Start a room or use --from <room-id>.");
+    const source = opts.from ? teamFromRoom(opts.from) : { team: teamFromSetup(last!) };
+    saveTeam(name, source.team, opts.replace);
+    if (source.warning) console.error(source.warning);
+    console.log(`Saved native team ${name} (${source.team.seats.join(", ")}). Start fresh with room start --team ${name}`);
+  }));
+teams.command("remove <name>").description("Remove only the named team, keeping all rooms")
+  .action((name: string) => withConfig(() => {
+    removeTeam(name);
+    console.log(`Removed team ${name}.`);
+  }));
+
 roomOptions(
   program
     .command("start [seats...]")
+    .option("--team <name>", "open a fresh room with a saved team")
     .description("Open a room with the named seats (nothing joins by default) and talk in a REPL")
     .option("--name <name>", "room display name (default: main, or main-2, main-3, ... if taken here); history lives in the global Room config"),
 ).action(async (names: string[], opts: StartOptions & { name?: string }) => {
@@ -610,13 +652,14 @@ roomOptions(
     process.exit(EXIT.CONFIG);
   }
   const name = opts.name ?? freshManagedName(cwd);
-  const seats = lineup(names, opts.roomFile, [], cwd);
+  const setup = withConfig(() => launchTeam(names, opts));
+  const seats = lineup(names, opts.roomFile, setup?.seats, cwd);
   withConfig(() => profileOverrides(seats, opts.profile));
   withConfig(() => skillPinOverrides(seats, opts.pinSkill));
   if (opts.hybrid || opts.hybridAs !== undefined) checkHubBinding(opts.hybridAs ?? name, null);
   const saved = createManagedRoom(cwd, name);
   if (!opts.name && name !== "main") console.error(`room: opening a new room, "${name}" (room resume <id> continues an old one)`);
-  await runRoom(name, seats, opts, undefined, saved.id);
+  await runRoom(name, seats, opts, setup, saved.id);
 });
 
 roomOptions(
@@ -626,6 +669,7 @@ roomOptions(
 ).action(async (ref: string, names: string[], opts: StartOptions) => runSavedRoom(ref, names, opts));
 
 startupOptions(program.command("acp [seats...]"))
+  .option("--team <name>", "use a saved team for editor rooms")
   .description("Serve the room as an ACP agent on stdio, for an editor (Zed, VS Code); each editor session is a room")
   .option("--human <name>", "your name in the transcript (default: the menu's, else Corina)")
   .option("--room-file <file>", "TOML with seats, profiles, modes, roles and policy")
@@ -639,19 +683,21 @@ startupOptions(program.command("acp [seats...]"))
   .action(async (names: string[], opts: Omit<StartOptions, "cwd">) => {
     // stdout is the wire; anything else printed there corrupts it.
     console.log = console.info = console.debug = console.warn = (...a: unknown[]) => console.error(...a);
-    const seats = lineup(names, opts.roomFile);
+    const saved = withConfig(() => launchTeam(names, opts) ?? loadSettings());
+    const seats = lineup(names, opts.roomFile, saved.seats);
     const stream = acp.ndJsonStream(
       Writable.toWeb(process.stdout) as WritableStream<Uint8Array>,
       Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
     );
-    const saved = withConfig(() => loadSettings());
     const seatsFor = (cwd: string) => {
-      const selected = lineup(names, opts.roomFile, [], cwd);
+      const selected = lineup(names, opts.roomFile, saved.seats, cwd);
       return withSeatDefaults(withRoles(selected, settingRoles(selected, saved)), saved);
     };
     const file = opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)) : undefined;
     const server = serveAcp(stream, {
       seats: seatsFor(process.cwd()),
+      personas: saved.personas,
+      explicitRoles: Object.keys(file?.roles ?? {}),
       profileOverrides: withConfig(() => profileOverrides(seats, opts.profile, file)),
       skillPinOverrides: withConfig(() => skillPinOverrides(seats, opts.pinSkill, file)),
       resolveSeats: seatsFor,
@@ -665,7 +711,7 @@ startupOptions(program.command("acp [seats...]"))
       auto: opts.auto,
       wake: wakeOpt(opts.wake) ?? saved.wake,
       cap: opts.cap !== undefined ? capOpt(opts.cap) : saved.cap === "off" ? null : saved.cap,
-      mode: opts.parallel ? "parallel" : undefined,
+      mode: opts.parallel ? "parallel" : saved.mode,
       turnTimeoutMs: Number(opts.turnTimeout) * 1000,
       log: (line) => console.error(`room: ${line}`),
     });

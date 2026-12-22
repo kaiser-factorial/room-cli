@@ -7,7 +7,7 @@
  * Keys: ↑↓ move, enter picks or edits, space toggles, ←→ cycles a choice,
  * esc goes back, q quits from home.
  */
-import { Box, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput, useStdout } from "ink";
 import TextInput from "ink-text-input";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultProfile, PROFILES, type StartupProfile } from "../../profiles.js";
@@ -19,6 +19,8 @@ import { DEFAULT_MODERATOR_MODEL } from "../../moderator.js";
 import type { SeatConfig } from "../../seat/types.js";
 import { untaggedAudience } from "../../coordination/wake.js";
 import { maskKey, type Settings } from "../../settings.js";
+import { applyTeam, teamFromSetup, type Team } from "../../teams.js";
+import { sanitizeForTerminal } from "../terminal.js";
 
 /** The global history has two kinds of rooms with different reopen semantics. */
 export type ManagedPastRoomSummary = {
@@ -29,6 +31,7 @@ export type ManagedPastRoomSummary = {
   cwd: string;
   started?: string;
   seats: string[];
+  latestSeats?: string[];
   updated: Date;
   bytes: number;
   archived: boolean;
@@ -61,6 +64,12 @@ export interface MenuContext {
   roles: Array<{ id: string; label: string }>;
   settings: Settings;
   lastSetup?: Settings;
+  teams: {
+    list: () => string[];
+    load: (name: string) => Team;
+    save: (name: string, team: Team, replace: boolean) => void;
+    fromRoom: (id: string) => { team: Team; warning?: string };
+  };
   firstRun: boolean;
   /** The saved OpenRouter key, or the environment's. */
   openrouterKey?: string;
@@ -77,7 +86,7 @@ export interface MenuContext {
   cwd: string;
 }
 
-type Screen = "home" | "start" | "configure" | "moderator" | "skills" | "rooms" | "room" | "resumeSeats" | "view";
+type Screen = "home" | "start" | "teams" | "configure" | "moderator" | "skills" | "rooms" | "room" | "resumeSeats" | "view";
 
 interface Editing {
   label: string;
@@ -90,10 +99,13 @@ const MOD_CHOICES = ["auto", "you", "off", "model"] as const;
 
 export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult) => void }) {
   const { exit } = useApp();
+  const { stdout } = useStdout();
   const [screen, setScreen] = useState<Screen>("home");
   const [cursor, setCursor] = useState(0);
   const [settings, setSettings] = useState<Settings>(ctx.settings);
   const [draft, setDraft] = useState<Settings>(ctx.settings);
+  const [teamName, setTeamName] = useState<string>();
+  const [teams, setTeams] = useState<{ name: string; seats?: string[] }[]>([]);
   const [key, setKey] = useState<string | undefined>(ctx.openrouterKey);
   const [editing, setEditing] = useState<Editing | undefined>();
   const [note, setNote] = useState<string | undefined>(ctx.firstRun ? "Welcome. Choose Start room, then Configure room to pick your seats." : undefined);
@@ -135,6 +147,14 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     }
   };
   const go = (s: Screen) => {
+    if (s === "teams") {
+      try {
+        setTeams(ctx.teams.list().map(name => {
+          try { return { name, seats: ctx.teams.load(name).seats }; }
+          catch { return { name }; }
+        }));
+      } catch (err) { return setNote((err as Error).message); }
+    }
     if (s === "rooms") refreshRooms();
     setScreen(s);
     setCursor(0);
@@ -167,13 +187,40 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     setResumeDraft({ ...target, roster, missing, seats: room.seats.filter((seat) => available.has(seat)) });
     go("resumeSeats");
   };
-  const configure = () => {
-    setDraft(structuredClone(settings));
+  const configure = (name?: string) => {
+    try {
+      setDraft(structuredClone(name ? applyTeam(settings, ctx.teams.load(name)) : settings));
+    } catch (err) { return setNote((err as Error).message); }
+    setTeamName(name);
     go("configure");
+  };
+  const saveAsTeam = (source: () => { team: Team; warning?: string }) => {
+    try {
+      const { team, warning } = source();
+      setNote(warning ?? `Saves ${team.seats.join(", ")} and their personas. Joined chats stay separate.`);
+      setEditing({ label: "Team name", value: "", done: value => {
+        const name = value.trim();
+        const write = (replace: boolean) => {
+          try {
+            ctx.teams.save(name, team, replace);
+            if (screen === "teams") go("teams");
+            setNote(`Saved team ${name}.${warning ? " " + warning : ""}`);
+          } catch (err) { setNote((err as Error).message); }
+        };
+        try {
+          if (ctx.teams.list().includes(name)) {
+            setEditing({ label: `Replace team ${name}? Type yes`, value: "", done: v =>
+              v.trim() === "yes" ? write(true) : setNote("Team unchanged.") });
+          } else write(false);
+        } catch (err) { setNote((err as Error).message); }
+      } });
+    } catch (err) { setNote((err as Error).message); }
   };
   const edit = (patch: Partial<Settings>) => setDraft((s) => ({ ...s, ...patch }));
 
   const inRoom = draft.seats ?? [];
+  const missingSeats = inRoom.filter(name => !ctx.roster.some(s => s.name === name));
+  const backFromConfig = () => go(teamName ? "teams" : "start");
   const roleIds = ["", ...ctx.roles.map((r) => r.id)];
   const modSpec = settings.moderator ?? "auto";
   const modChoice: (typeof MOD_CHOICES)[number] = (MOD_CHOICES as readonly string[]).includes(modSpec) ? (modSpec as "auto") : "model";
@@ -214,20 +261,36 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         enter: () => ctx.lastSetup?.seats?.length ? start(ctx.lastSetup) : setNote("No last setup saved yet. Start a default or configured room first."),
       },
       { label: "Configure room", enter: configure },
+      { label: "Saved teams", hint: "Review a lineup or start a new conversation.", enter: () => go("teams") },
       { label: "Back", enter: () => go("home") },
     ];
+  } else if (screen === "teams") {
+    title = "Saved teams";
+    body = <Text dimColor>{teams.length ? "Enter to review, edit or start a fresh room." : "No teams yet. Save a lineup here or from Past rooms."}</Text>;
+    rows = [
+      ...teams.map(({ name, seats }) => ({
+        label: `${name} · ${seats?.join(", ") ?? "unreadable"}`, enter: () => configure(name),
+      })),
+      { label: "Configure a new team", enter: configure },
+      ...(ctx.lastSetup?.seats?.length ? [{ label: "Save last setup as team",
+        enter: () => saveAsTeam(() => ({ team: teamFromSetup(ctx.lastSetup!) })) }] : []),
+      { label: "Back", enter: () => go("start") },
+    ];
   } else if (screen === "configure") {
-    title = "Configure room";
+    title = teamName ? `Configure room · ${teamName}` : "Configure room";
     body = <Text dimColor>Tab sets the seat profile · S opens skill pins · * profile override</Text>;
     const cycleDefault = (d: number) => edit({ profile: PROFILES[(PROFILES.indexOf(draft.profile ?? "coding") + d + PROFILES.length) % PROFILES.length] });
     rows = [
+      ...(missingSeats.length ? [{ label: `Remove unavailable seats (${missingSeats.join(", ")})`,
+        enter: () => edit({ seats: inRoom.filter(n => !missingSeats.includes(n)) }) }]
+        : teamName ? [{ label: `Start fresh with ${inRoom.join(", ") || "no seats"}`, enter: () => start(draft) }] : []),
       {
         label: `Your name: ${draft.human ?? "Corina"}`,
         enter: () => setEditing({ label: "Your name", value: draft.human ?? "Corina", done: (v) => v.trim() && edit({ human: v.trim() }) }),
       },
       ...ctx.roster.map((s): Row => {
         const on = inRoom.includes(s.name);
-        const role = draft.roles?.[s.name] ?? s.role ?? "";
+        const role = draft.roles?.[s.name] === "none" ? "" : draft.roles?.[s.name] ?? s.role ?? "";
         const persona = draft.personas?.[s.name];
         const override = Object.hasOwn(draft.profiles ?? {}, s.name) ? draft.profiles?.[s.name] : undefined;
         const profile = defaultProfile(s, draft);
@@ -239,7 +302,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
               {` ${s.name.padEnd(8)} role: ${(ctx.roles.find((r) => r.id === role)?.label ?? "none").padEnd(12)} `}
               <Text color="cyan">{(profile + (override || s.profile ? "*" : "")).padEnd(11)}</Text>
               {pinCount ? <Text color="yellow">{` pins ${pinCount}`}</Text> : null}
-              {` persona: ${persona ? truncate(persona, pinCount ? 13 : 20) : "none"}`}
+              {` persona: ${persona ? truncate(sanitizeForTerminal(persona), pinCount ? 13 : 20) : "none"}`}
             </Text>
           ),
           hint: "space in/out · ←→ role · tab profile · s skill pins · enter persona",
@@ -252,11 +315,12 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
             else delete profiles[s.name];
             edit({ profiles });
           },
-          space: () => edit({ seats: on ? inRoom.filter((x) => x !== s.name) : ctx.roster.map((r) => r.name).filter((n) => n === s.name || inRoom.includes(n)) }),
+          space: () => edit({ seats: on ? inRoom.filter(x => x !== s.name) : [...inRoom, s.name] }),
           cycle: (d) => {
             const next = roleIds[(roleIds.indexOf(role) + d + roleIds.length) % roleIds.length];
             const roles = { ...(draft.roles ?? {}) };
             if (next) roles[s.name] = next;
+            else if (s.role) roles[s.name] = "none";
             else delete roles[s.name];
             edit({ roles });
           },
@@ -295,12 +359,18 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         },
       },
       {
+        label: `Turn order: ${draft.mode ?? "sequential"}`,
+        hint: "←→ or enter",
+        cycle: () => edit({ mode: draft.mode === "parallel" ? "sequential" : "parallel" }),
+        enter: () => edit({ mode: draft.mode === "parallel" ? "sequential" : "parallel" }),
+      },
+      {
         label: `Open rooms in: ${draft.tui === false ? "the plain REPL" : "the TUI"}`,
         hint: "←→ or enter",
         cycle: () => edit({ tui: draft.tui === false }),
         enter: () => edit({ tui: draft.tui === false }),
       },
-      { label: <Text bold>Start room</Text>, enter: () => start(draft) },
+      ...(!teamName || missingSeats.length ? [{ label: <Text bold>Start room</Text>, enter: () => start(draft) }] : []),
       {
         label: "Save as default",
         enter: () => {
@@ -308,7 +378,8 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
           setSettings(structuredClone(draft));
         },
       },
-      { label: "Back", enter: () => go("start") },
+      { label: "Save as team", hint: "Use a new name to keep the original team.", enter: () => saveAsTeam(() => ({ team: teamFromSetup(draft, ctx.roster) })) },
+      { label: "Back", enter: backFromConfig },
     ];
   } else if (screen === "moderator") {
     title = "Moderator";
@@ -440,6 +511,11 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
             setNote(`Archived; freed ${humanBytes(saved)}. Resume unpacks it.`);
           }, (err: Error) => setNote(`Not archived: ${err.message}`)),
       },
+      ...((managed.latestSeats ?? managed.seats).length ? [{
+        label: `Save as team (${(managed.latestSeats ?? managed.seats).join(", ")})`,
+        hint: "Uses the last workspace's native seats. Existing chats reconnect separately.",
+        enter: () => saveAsTeam(() => ctx.teams.fromRoom(managed.id)),
+      }] : []),
       { label: "Back", enter: () => go("rooms") },
     ];
   } else if (screen === "room" && picked?.kind === "hosted") {
@@ -489,7 +565,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   useInput((input, k) => {
     if (browsing || pinSeat) return;
     if (editing) {
-      if (k.escape) setEditing(undefined);
+      if (k.escape) { setEditing(undefined); setNote(undefined); }
       return;
     }
     if (screen === "view") {
@@ -508,7 +584,8 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     else if (input === " ") (rows[cursor]?.space ?? rows[cursor]?.enter)?.();
     else if (k.leftArrow) rows[cursor]?.cycle?.(-1);
     else if (k.rightArrow) rows[cursor]?.cycle?.(1);
-    else if (k.escape) go(screen === "room" ? "rooms" : screen === "resumeSeats" ? "room" : screen === "configure" ? "start" : "home");
+    else if (k.escape && screen === "configure") backFromConfig();
+    else if (k.escape) go(screen === "room" ? "rooms" : screen === "resumeSeats" ? "room" : screen === "teams" ? "start" : "home");
     else if (input === "q" && screen === "home") finish({ action: "quit" });
   });
 
@@ -537,16 +614,19 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   }
 
   const hint = editing ? undefined : rows[cursor]?.hint;
+  const reserved = 5 + Number(!!body) + Number(!!hint) + (note ? 2 : 0) + (editing ? 2 : 0);
+  const count = Math.max(4, (stdout.rows || 30) - reserved);
+  const first = Math.max(0, Math.min(cursor - Math.floor(count / 2), rows.length - count));
   return (
     <Box flexDirection="column">
       <Text bold color="cyan">
-        {title}
+        {title}{rows.length > count ? `  ${cursor + 1}/${rows.length}` : ""}
       </Text>
       {body}
       <Box flexDirection="column" marginTop={1}>
-        {rows.map((r, i) => (
-          <Text key={i} inverse={i === cursor && !editing}>
-            {i === cursor ? "› " : "  "}
+        {rows.slice(first, first + count).map((r, i) => (
+          <Text key={first + i} inverse={first + i === cursor && !editing}>
+            {first + i === cursor ? "› " : "  "}
             {r.label}
           </Text>
         ))}
@@ -559,8 +639,8 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
             mask={editing.mask ? "*" : undefined}
             onChange={(v) => setEditing({ ...editing, value: v })}
             onSubmit={(v) => {
-              editing.done(v);
               setEditing(undefined);
+              editing.done(v);
             }}
           />
         </Box>

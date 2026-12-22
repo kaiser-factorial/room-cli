@@ -88,6 +88,9 @@ export interface RoomOptions {
   /** Explicit per-launch choices (CLI or room file), including on resume. */
   profileOverrides?: Record<string, StartupProfile>;
   skillPinOverrides?: SkillPins;
+  /** Only the user's extra persona text, separate from the roster's prompts. */
+  personas?: Record<string, string>;
+  explicitRoles?: string[];
   human: string;
   ui: RoomUI;
   /** Where the transcript and state live. Default: `<cwd>/.room/<name>`. */
@@ -149,6 +152,8 @@ export interface RoomState {
   cap?: number | null;
   /** Roles set with `/role`, over the roster's. `null`: no role. */
   roles?: Record<string, string | null>;
+  /** Per-seat startup choices before /role changes. No roster prompt or promptFile. */
+  startup?: Record<string, { role?: string; persona?: string }>;
   profiles?: Record<string, StartupProfile>;
   skillPins?: SkillPins;
   /** The lineup, in roster order, as last opened. `room resume` reopens it. */
@@ -351,6 +356,7 @@ export class Room {
           wake: previous?.wake,
           cap: previous?.cap,
           roles: previous?.roles,
+          startup: previous?.startup,
           profiles: previous?.profiles,
           skillPins: previous?.skillPins,
           seats: previous?.seats,
@@ -365,16 +371,23 @@ export class Room {
     const overrides = new Map(Object.entries(opts.profileOverrides ?? {}));
     const savedPins = new Map(Object.entries(this.state.skillPins ?? {}));
     const explicitPins = new Map(Object.entries(opts.skillPinOverrides ?? {}));
+    const startup = new Map(Object.entries(this.state.startup ?? {}));
     const seats = opts.seats.map(seat => {
       const profile = overrides.get(seat.name) ?? profiles.get(seat.name) ?? seat.profile ?? "coding";
       if (!PROFILES.includes(profile)) throw new ConfigError(`Unknown startup profile for ${seat.name}`);
       profiles.set(seat.name, profile);
       const skillPins = parseSkillPins(explicitPins.get(seat.name) ?? savedPins.get(seat.name) ?? seat.skillPins ?? [], `${seat.name} skill pins`);
       savedPins.set(seat.name, skillPins);
-      return { ...seat, profile, skillPins };
+      const prior = startup.get(seat.name);
+      const role = prior && !opts.explicitRoles?.includes(seat.name) ? prior.role : seat.role;
+      const persona = prior ? prior.persona : opts.personas?.[seat.name];
+      startup.set(seat.name, { role, persona });
+      const prompt = persona ? [seat.prompt, persona].filter(Boolean).join("\n\n") : seat.prompt;
+      return { ...seat, profile, skillPins, role, prompt };
     });
     this.state.profiles = Object.fromEntries(profiles);
     this.state.skillPins = Object.fromEntries(savedPins);
+    if (lease) this.state.startup = Object.fromEntries(startup);
     this.opts = { ...opts, seats };
     this.state.mode ??= "sequential";
     if (opts.auto) this.state.auto = true;

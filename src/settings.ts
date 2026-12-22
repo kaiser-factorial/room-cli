@@ -32,6 +32,7 @@ export interface Settings extends ProfileSettings {
   /** `auto`, `you`, `off`, or an OpenRouter model id. */
   moderator?: string;
   wake?: WakeMode;
+  mode?: "parallel" | "sequential";
   cap?: number | "off";
   /** Open rooms in the TUI. */
   tui?: boolean;
@@ -97,6 +98,7 @@ function readSettings(path: string): Settings {
     personas: map(doc.personas),
     moderator: str(doc.moderator),
     wake: doc.wake === "all" || doc.wake === "last" || doc.wake === "addressed" ? doc.wake : undefined,
+    mode: doc.mode === "parallel" || doc.mode === "sequential" ? doc.mode : undefined,
     cap: typeof doc.cap === "number" ? doc.cap : doc.cap === "off" ? "off" : undefined,
     tui: typeof doc.tui === "boolean" ? doc.tui : undefined,
     shareSkills: typeof doc.shareSkills === "boolean" ? doc.shareSkills : undefined,
