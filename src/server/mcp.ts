@@ -96,8 +96,11 @@ export const TOOLS = [
   },
   {
     name: "skill",
-    description: "One skill in full: its SKILL.md and the files beside it, to follow as its instructions say.",
-    inputSchema: { type: "object", properties: { name: { type: "string", description: "Skill name or exact content id from search" }, source: { type: "string", description: "Source selector from search, or harness if unambiguous" } }, required: ["name"] },
+    description: "Read one active Room skill and list its supporting files. Human limits still apply.",
+    inputSchema: { type: "object", properties: {
+      name: { type: "string", description: "Name, full topic/name (e.g. game/audio/speaker-check) or content ID" },
+      source: { type: "string", description: "Source selector from search, or harness if unambiguous" },
+    }, required: ["name"] },
   },
   {
     name: "skill_market",
@@ -105,6 +108,28 @@ export const TOOLS = [
     inputSchema: { type: "object", properties: { query: { type: "string" }, harness: { type: "string" }, marketplace: { type: "string" }, offset: { type: "integer", minimum: 0 } } },
   },
 ];
+
+/** Keep the same inputs and authorization checks for every advertised tool.
+ * Lighter profiles only need short discovery hints alongside those schemas. */
+const brief: Record<string, string> = {
+  inbox: "Read pending posts and mark them read. Use preview to leave unread.",
+  post: "Post a brief interim update. Optional re is an entry ID. Tag @name on the first or last line to wake. Rate limited. Room posts your final reply.",
+  status: "Activity, settings, holds, handoffs and revision results.",
+  who: "Participants and unread counts.",
+  history: "Read shared Room history by thread or page.",
+  coordinate: "Share an assignment (owner, text, optional replacement id), ack/result/cancel by id, or work update. Evidence is a text reference.",
+  pins: "Read the host's pinned notes.",
+  show: "Full entries and tool calls by ID or page.",
+  diff: "Unlanded changes by seat (default self), or shared working changes.",
+  skills: "Browse Room topics, follow path or search by query. Up to 8 per page.",
+  skill: "Read one active Room skill. Human limits still apply.",
+};
+
+export function toolsForProfile(profile: StartupProfile) {
+  if (profile === "coding") return TOOLS;
+  return TOOLS.filter(tool => offersTool(profile, tool.name))
+    .map(tool => ({ ...tool, description: brief[tool.name] ?? tool.description }));
+}
 
 interface Rpc {
   jsonrpc: "2.0";
@@ -190,7 +215,7 @@ export class RoomMcp {
       case "ping":
         return ok({});
       case "tools/list":
-        return ok({ tools: TOOLS.filter(tool => offersTool(this.profile(seat), tool.name)) });
+        return ok({ tools: toolsForProfile(this.profile(seat)) });
       case "tools/call": {
         const name = String(m.params?.name ?? "");
         const args = (m.params?.arguments ?? {}) as Record<string, unknown>;

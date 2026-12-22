@@ -1,4 +1,4 @@
-import { filterSkills, nameMatches, originsOf, plain, skillLabel, type Skill, type SkillFilter } from "./skills.js";
+import { filterSkills, nameMatches, originsOf, plain, resolveSkill, skillLabel, type Skill, type SkillFilter } from "./skills.js";
 
 // Use only catalog metadata. Topics are labels, never directory names to open.
 export function validTopic(value: unknown): value is string {
@@ -49,7 +49,7 @@ export function topicSummary(skills: Skill[]): string {
 
 export type SkillRow = { path: string; count: number; single?: Skill } | { skill: Skill };
 
-export function skillBranch(all: Skill[], filter: SkillFilter = {}): { rows: SkillRow[]; count: number } {
+export function skillBranch(all: Skill[], filter: SkillFilter = {}, expandUpTo = 0): { rows: SkillRow[]; count: number } {
   const path = filter.path ?? "";
   if (path && !validTopic(path)) throw new Error("Use a listed topic path, e.g. engineering/testing.");
   const prefix = path ? path + "/" : "";
@@ -58,7 +58,7 @@ export function skillBranch(all: Skill[], filter: SkillFilter = {}): { rows: Ski
   const count = hits.length;
   // A search jumps straight to results in this subtree. Avoid a pointless
   // sequence of single choices when every skill belongs to the same topic.
-  if (filter.query?.trim() || hits.every(hit => hit.topic === hits[0].topic))
+  if (filter.query?.trim() || (path && count <= expandUpTo) || hits.every(hit => hit.topic === hits[0].topic))
     return { count, rows: hits.map(({ skill }) => ({ skill })) };
 
   const groups = new Map<string, Skill[]>();
@@ -83,31 +83,45 @@ export function parentTopic(path: string): string {
   return path.split("/").slice(0, -1).join("/");
 }
 
+/** A known topic/name can be opened in one call. Only select from active
+ * metadata. Literal registered names (including slashes) keep their meaning. */
+export function resolveTopicSkill(all: Skill[], name: string, source?: string): Skill {
+  const path = parentTopic(name);
+  if (!validTopic(path) || all.some(s => nameMatches(s, name)))
+    return resolveSkill(all, name, source);
+  return resolveSkill(all.filter(s => topicOf(s) === path), name.slice(path.length + 1), source);
+}
+
 /** Small, paged tool responses. Never read a skill body or import a package. */
 export function describeSkills(all: Skill[], filter: SkillFilter & { details?: boolean } = {}): string {
   if (!all.length) return "No skills are shared in this room.";
-  const { rows, count } = skillBranch(all, filter);
+  // Once a seat follows a topic, show everything that fits on one page.
+  // The interactive pickers still navigate one folder at a time.
+  const pageSize = 8;
+  const { rows, count } = skillBranch(all, filter, pageSize);
   if (!count) return "No matching skills. Omit path for all topics or try a shorter query.";
   const start = filter.offset ?? 0;
   if (!Number.isSafeInteger(start) || start < 0 || start >= rows.length)
     throw new Error(`Use an offset from 0 to ${rows.length - 1}.`);
-  const page = rows.slice(start, start + 8);
+  const page = rows.slice(start, start + pageSize);
   const end = start + page.length;
   const lines = [`${count} of ${all.length} active skills · ${filter.path || "all topics"} · ${start + 1}–${end} of ${rows.length} entries`];
   for (const row of page) {
-    if ("path" in row) lines.push(`- ${row.count} · skills({"path":"${row.path}"})`);
     const s = "skill" in row ? row.skill : filter.path && row.single;
+    if ("path" in row && !s) lines.push(`- ${row.count} · skills({"path":"${row.path}"})`);
     if (s) {
       // Names must be unique across the whole library, not only this page.
       const unique = !all.some(other => other !== s && (other.id === s.name || nameMatches(other, s.name)));
       const name = unique && s.name.length <= 80 ? s.name : s.id ?? s.name;
       const sources = [...new Set(originsOf(s).map(o => o.harness))].join(", ");
-      const label = plain(skillLabel(s, all)).slice(0, 100);
-      lines.push(`${"path" in row ? "  ↳" : "-"} ${label}: ${plain(s.description).slice(0, 100) || "no description"}\n  ${sources} · skill(${JSON.stringify({ name })})`);
+      const label = name === s.name ? "" : plain(skillLabel(s, all)).slice(0, 100) + " · ";
+      const topic = topicOf(s);
+      const branch = filter.path && topic !== filter.path ? topic + " · " : "";
+      lines.push(`- ${branch}${label}skill(${JSON.stringify({ name })}) · ${plain(s.description).slice(0, 100) || "no description"} (${sources})`);
       if (filter.details) lines.push(`  id=${s.id ?? s.name} · sources=${originsOf(s).map(o => o.id).join(", ")}`);
     }
   }
-  if (page.some(row => "path" in row)) lines.push("Follow a topic or pass query to search. Omit path for all topics.");
+  if (page.some(row => "path" in row && !(filter.path && row.single))) lines.push("Follow a topic or search with query.");
   if (end < rows.length) lines.push(`Next page · repeat with offset=${end}`);
   return lines.join("\n");
 }

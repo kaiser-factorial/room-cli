@@ -355,10 +355,12 @@ describe("sharing skills and MCP servers with every seat", () => {
       });
       return ((await res.json()) as { result: { content: Array<{ text: string }> } }).result.content[0].text;
     };
-    expect(await call("skills")).toContain("- pdf: Read PDFs");
+    expect(await call("skills")).toContain('skill({"name":"pdf"}) · Read PDFs');
     expect(await call("skill", { name: "PDF" })).toContain("Use pdftotext.");
     await room.say("@grok hi");
     expect(fakes.get("grok")!.prompts[0]).toContain("The room also shares 1 skill");
+    expect(fakes.get("grok")!.prompts[0]).toContain("room__skill({name:string,source?:string})");
+    expect(fakes.get("grok")!.prompts[0]).toContain("room__skills({path?:string,query?:string})");
     await room.stop();
   });
 });

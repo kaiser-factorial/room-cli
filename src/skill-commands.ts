@@ -1,4 +1,4 @@
-import { skillBranch, validTopic } from "./skill-tree.js";
+import { resolveTopicSkill, skillBranch, validTopic } from "./skill-tree.js";
 import type { Room } from "./room.js";
 import { filterSkills, originsOf, readSkill, resolveSkill, skillLabel, type Skill, type SkillFilter } from "./skills.js";
 export type CommandOutput = (line: string, style?: {
@@ -135,7 +135,7 @@ export async function runSkillCommand(room: Room, cmd: string, args: string[], o
     else if (cmd === "/skill") {
       if (a.rest.length !== 1)
         throw new Error("Usage: /skill <name|id> [--source <source>]");
-      const s = resolveSkill(lib.active, a.rest[0], a.source ?? a.filter.harness);
+      const s = resolveTopicSkill(lib.active, a.rest[0], a.source ?? a.filter.harness);
       for (const line of readSkill(s).split("\n"))
         out(line);
     }

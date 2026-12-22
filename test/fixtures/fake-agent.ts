@@ -83,7 +83,7 @@ function httpPost(url: string, body: unknown): Promise<string> {
 
 /** The first text of a tools/call result from the room's server. */
 async function callRoomTool(sessionId: string, name: string, args: unknown): Promise<string> {
-  const server = mcpBySession.get(sessionId)?.find((m) => m.name === "room");
+  const server = mcpBySession.get(sessionId)?.find((m) => m.name === (opt("--expect-server") ?? "room"));
   if (!server) return "no room server";
   const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } } };
   const call = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } };

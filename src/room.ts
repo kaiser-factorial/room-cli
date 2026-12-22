@@ -40,7 +40,7 @@ import { BACKGROUND, buildPreamble, LAND, PASS, roleList, rolePrompt } from "./p
 import { humanTags, parseAddress } from "./scheduler.js";
 import { describeError, withTimeout } from "./seat/acp.js";
 import { createSeat } from "./seat/index.js";
-import { codexCatalogSeat } from "./seat/codex-startup.js";
+import { managedServer, managedStartup } from "./seat/startup.js";
 import { CLAUDE_ACP, type ClaudeStartup } from "./seat/claude-startup.js";
 import { PROFILES, type StartupProfile } from "./profiles.js";
 import { pickAskMode } from "./seat/modes.js";
@@ -51,10 +51,9 @@ import { replyId, resolveReply, type WakeEvent } from "@kaiser-factorial/room-pr
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
 import { Hub, checkHubBinding } from "./hub/hub.js";
 import { processStart, recordRoom } from "./history.js";
-import { describeSkills, topicSummary } from "./skill-tree.js";
+import { describeSkills, resolveTopicSkill, topicSummary } from "./skill-tree.js";
 import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } from "./discover.js";
 import { SkillLibrary } from "./skill-library.js";
-import { resolveSkill } from "./skills.js";
 import { moderatorFor, type LimitCase, type Moderator, type Verdict } from "./moderator.js";
 import { managedRoomDir, prepareManagedEpisode, type ManagedLease } from "./managed-store.js";
 
@@ -294,7 +293,7 @@ export class Room {
   private mcp?: RoomMcp;
   private hub?: Hub;
   /** Seats given the room's tools, told about them in their preamble. */
-  private readonly withTools = new Set<string>();
+  private readonly withTools = new Map<string, "room" | "roomseat">();
   /** How far a seat mid-turn has read, its prompt plus what `inbox` showed it. */
   private readonly reading = new Map<string, number>();
   /** A seat's posts this turn: how many, when the last was, and what it said. */
@@ -716,18 +715,20 @@ export class Room {
           : seatConfig;
         const cwd = this.seatCwd(config.name);
         const notice = (text: string) => ui.status(`${this.label(config.name)} ${text}`);
-        const launch = this.mcp ? codexCatalogSeat(config, this.sharedSkills, cwd) : config;
+        const launch = managedStartup(config, this.mcp ? this.sharedSkills : undefined, cwd);
         const seat = this.opts.makeSeat ? this.opts.makeSeat(launch, decide, notice) : createSeat(launch, decide, notice, this.opts.claudeStartup);
         this.seats.set(config.name, seat);
         const info = await seat.start();
-        if (this.mcp && seat.useMcp) {
+        const server = managedServer(config, info.agentName);
+        if (this.mcp && seat.useMcp && server) {
           const mine = harnessOf(config.command);
           // With strict MCP config Claude won't load even its own servers.
           // Explicitly pass the ones the human chose to share through Room.
           const includeOwn = this.opts.claudeStartup?.roomMcpOnly && info.agentName === CLAUDE_ACP;
           const extras = config.profile === "coding" ? this.opts.shareMcp ?? [] : [];
-          seat.useMcp(this.mcp.endpoint(config.name), extras.filter(e => includeOwn || e.harness !== mine));
-          this.withTools.add(config.name);
+          seat.useMcp({ ...this.mcp.endpoint(config.name), name: server },
+            extras.filter(e => e.name !== server && (includeOwn || e.harness !== mine)));
+          this.withTools.set(config.name, server);
         }
         // A reopened room: reattach to the seat's saved session, or start fresh and replay.
         const saved = this.state.sessions[config.name];
@@ -1448,6 +1449,7 @@ export class Room {
       linked: this.linked,
       landCheck: this.state.landCheck ?? undefined,
       tools: this.withTools.has(name),
+      server: this.withTools.get(name),
       wake: this.state.wake,
       skills: this.withTools.has(name) ? this.sharedSkills.length : 0,
       topics: this.withTools.has(name) ? topicSummary(this.sharedSkills) : undefined,
@@ -2091,7 +2093,7 @@ export class Room {
       show: (seat, args) => this.show(args),
       diff: (seat, args) => this.diffFor(seat, args.seat ?? seat),
       skills: (_seat, args) => describeSkills(this.sharedSkills, args),
-      skill: (_seat, name, source) => readSkill(resolveSkill(this.sharedSkills, name, source)),
+      skill: (_seat, name, source) => readSkill(resolveTopicSkill(this.sharedSkills, name, source)),
       skillMarket: (_seat, args) => {
         const found = this.skillLibrary.market(args);
         const packages = this.skillLibrary.packages(args).slice(args.offset ?? 0, (args.offset ?? 0) + 20);

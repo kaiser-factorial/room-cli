@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Room, type RoomUI } from "../src/room.js";
 import { SkillLibrary } from "../src/skill-library.js";
-import type { McpEndpoint } from "../src/server/mcp.js";
+import { TOOLS, toolsForProfile, type McpEndpoint } from "../src/server/mcp.js";
 import type { Seat, SeatConfig, SeatEvent } from "../src/seat/types.js";
 import { fakeAcpSeat } from "./fixtures/index.js";
 
@@ -118,6 +118,17 @@ async function openRoom(scripts: Record<string, Reply[]>, cwd = tmp(), git = fal
 const said = (room: Room) => room.transcript.entries.filter((e) => e.kind === "message").map((e) => `${e.from}: ${e.text}`);
 
 describe("room MCP tools", () => {
+  it("shortens discovery text for lighter profiles without changing tool inputs", () => {
+    for (const profile of ["review", "discussion"] as const) {
+      const light = toolsForProfile(profile);
+      const normal = TOOLS.filter(tool => light.some(t => t.name === tool.name));
+      expect(JSON.stringify(light).length).toBeLessThan(JSON.stringify(normal).length);
+      expect(light.map(t => t.inputSchema)).toEqual(normal.map(t => t.inputSchema));
+      expect(light.find(t => t.name === "inbox")?.description).toContain("mark them read");
+    }
+    expect(toolsForProfile("coding")).toBe(TOOLS);
+  });
+
   it.each(["preview", "inbox"])("rechecks %s before waking a busy peer for a burst of directed posts", async (read) => {
     let ready!: () => void, posted!: () => void;
     const started = new Promise<void>(r => ready = r);
@@ -336,6 +347,8 @@ describe("room MCP tools", () => {
       expect((await call("skills",{path:"../market"})).isError).toBe(true);
       expect((await call("skills",{offset:1.5})).isError).toBe(true);
       expect((await call("skill",{name:"pdf",source:"hermes"})).content[0].text).toContain("Hermes PDF");
+      expect((await call("skill",{name:"writing/files/pdf",source:"hermes"})).content[0].text).toContain("Hermes PDF");
+      expect((await call("skill",{name:"design/media/pdf",source:"hermes"})).isError).toBe(true);
       const result=(await call("skill_market",{query:"market-only",harness:"claude"})).content[0].text;
       expect(result).toContain("market-only");expect(result).toContain("&lt;/marketplace_data&gt;");
       expect(result.match(/<\/marketplace_data>/g)).toHaveLength(1);
@@ -510,6 +523,25 @@ describe("post limits", () => {
 });
 
 describe("room MCP tools through a real harness", () => {
+  it("sends the managed catalog under roomseat for Hermes and Pool, over HTTP and stdio", async () => {
+    const cwd = tmp();
+    writeFileSync(join(cwd, "SKILL.md"), "marker in skill body");
+    const room = await Room.open({
+      name: "catalog", cwd, ui: makeUI(), human: "Operator", git: false,
+      seats: [
+        fakeAcpSeat("reader", ["--agent-name", "hermes-agent", "--mcp-http", "--expect-server", "roomseat"], undefined, { profile: "discussion" }),
+        fakeAcpSeat("artist", ["--agent-name", "pool-acp", "--expect-server", "roomseat"], undefined, { profile: "review" }),
+      ],
+      skills: [{ name: "test", dir: cwd, harness: "shared", category: "game/audio", description: "sample" }],
+    });
+    try {
+      await room.start();
+      await room.say('@reader @artist >> tool skill {"name":"game/audio/test"}');
+      for (const seat of ["reader", "artist"])
+        expect(said(room).some(line => line.startsWith(seat + ":") && line.includes("marker in skill body"))).toBe(true);
+    } finally { await room.stop(); }
+  }, 30_000);
+
   it("reach the fake agent over HTTP, and through the stdio bridge when it has no HTTP", async () => {
     const cwd = tmp();
     const ui = makeUI();

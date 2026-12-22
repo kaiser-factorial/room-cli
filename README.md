@@ -133,12 +133,42 @@ permissions, mode, Room policy, Git and worktree settings still apply.
 Choose those separately to enforce read-only access. Resuming a session
 can retain previously seen instructions and tools in its history.
 
-For `review` and `discussion`, Room asks managed Claude launches to use
-strict MCP configuration and disable native skills and slash commands.
-For `codex-acp`, Room requests session-only exclusions for duplicate Codex
-and shared skills available through Room. It preserves explicit
-`CODEX_CONFIG` skill overrides. Other adapters may still list their own
-skills and servers. These settings leave standalone harnesses unchanged.
+For `review` and `discussion`, Room sends shorter MCP tool descriptions
+and omits extra shared MCP servers. The following launch choices apply to
+managed seats. Room leaves standalone harness settings alone.
+
+| Harness | What changes at launch |
+| --- | --- |
+| Claude | Requests strict MCP configuration and disables native skills and slash commands. |
+| Codex ACP | Excludes duplicate Codex and shared skills available through Room for the session. Keeps explicit `CODEX_CONFIG` skill overrides. |
+| Grok | Skips Claude and Cursor skill and MCP imports. Grok’s own skills and workflows can still appear. |
+| Hermes ACP | Requests a skip of the initial configured MCP preload. Hermes can still discover tools later. Optionally filters duplicate skill names as described below. |
+| Pool and Laguna | Receive the shorter Room tool list. Pool controls native skill discovery. Laguna keeps its persona. |
+| Antigravity | Disables skill and slash expansion in the print CLI and community `antigravity-acp` adapter. The community adapter ignores session MCP servers, so Room uses reply-based coordination there. |
+
+Explicit seat and shell environment values take precedence over the Grok,
+Hermes and Antigravity launch defaults. If you have set `AGY_EXTRA_ARGS`,
+include `--disable-slash-commands` there to request the same behavior.
+The native `agy acp` command is separate from the community adapter. Room
+keeps your chosen adapter when reopening a seat.
+
+**Optional Hermes filter.** On Hermes versions with per-platform skill
+exclusions, add a `room` list under the existing `skills.platform_disabled`
+in your Hermes `config.yaml`. For example, if Room shares a Hermes skill
+named `speaker-check` and you have no other platform exclusions, use
+
+```yaml
+skills:
+  platform_disabled:
+    room: [speaker-check]
+```
+
+Include any existing `cli` and `acp` exclusions in that list too. Room sets
+`HERMES_PLATFORM=room` only for a lighter Hermes ACP seat with the skill
+tools available, when the list preserves those exclusions and every
+additional name has a Hermes source in the active Room catalog. If an
+entry is missing or a platform is already selected, Hermes keeps its usual
+platform. Global exclusions and Hermes’s essential skills still apply.
 
 ### Shared skills and MCP servers
 
@@ -166,6 +196,7 @@ The human can manage skills during a room:
 /skills --path engineering/testing       # go to a topic
 /skills pdf                              # search all active Room skills
 /skill pdf --source hermes               # read a particular source
+/skill game/art/game-assets              # open a known topic and name
 /skill-import                            # native/Room alignment by harness
 /skill-import claude                     # refresh only Claude's active skills
 /skill-market pdf                        # skills and remote plugin packages
@@ -214,6 +245,15 @@ Search respects `path`, `harness` and `marketplace`. Use `offset` for the
 next page and `details: true` for full IDs and source selectors. The catalog
 suggests a `skill({name, source?})` call using a unique name or exact ID.
 When all matches share one topic the browser skips straight to the results.
+Opening a topic with eight or fewer matches via MCP shows one line per skill,
+including nested topics. Larger topics keep their folder choices.
+
+For a known entry, go directly to `skill({"name":"game/art/game-assets"})`.
+The full topic must match. Names and IDs still work, and an exact registered
+name containing slashes takes precedence. Room resolves these labels in
+the active catalog only. A harness may still require tool discovery before
+making the call. Hermes and Pool register the managed endpoint as `roomseat`
+to distinguish it from an existing hosted `room` connection.
 
 Coding seats also get read-only `skill_market` search. A human command
 activates a marketplace skill. Basic CLI seats without a Room MCP
