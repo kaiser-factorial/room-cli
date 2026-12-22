@@ -1,7 +1,8 @@
 import { Box, Text, useInput } from "ink";
 import { useState } from "react";
 import { originsOf, readSkill, skillLabel, type Skill, type SkillFilter } from "../../skills.js";
-import { parentTopic, skillBranch } from "../../skill-tree.js";
+import { parentTopic, skillBranch, type SkillRow } from "../../skill-tree.js";
+import { MAX_SKILL_PINS, resolveSkillPins, skillPinFor } from "../../skill-pins.js";
 import { sanitizeForTerminal } from "../terminal.js";
 import { skillTextRows } from "../skill-text.js";
 
@@ -9,11 +10,12 @@ const LIST_ROWS = 8;
 const DETAIL_ROWS = 12;
 
 /** A bounded view of active skills. Searching and reading a skill never imports or activates it. */
-export function SkillPicker({ skills, filter, onClose, active = true }: {
+export function SkillPicker({ skills, filter, onClose, active = true, pins }: {
   skills: Skill[];
   filter: SkillFilter;
   onClose: () => void;
   active?: boolean;
+  pins?: { seat: string; values: string[]; change: (values: string[] | undefined) => void };
 }) {
   const [query, setQuery] = useState(filter.query ?? "");
   const [path, setPath] = useState(filter.path ?? "");
@@ -22,12 +24,18 @@ export function SkillPicker({ skills, filter, onClose, active = true }: {
   const [detail, setDetail] = useState<string[] | undefined>();
   const [detailTitle, setDetailTitle] = useState("");
   const [scroll, setScroll] = useState(0);
-  const { rows: matches, count } = skillBranch(skills, { ...filter, path, query });
+  const [note, setNote] = useState("");
+  const { rows: matches, count, summary } = skillBranch(skills, { ...filter, path, query }, { keepFolders: !!pins });
+  const resolved = pins && resolveSkillPins(skills, pins.values);
+  const pinOf = (row: SkillRow) => "path" in row
+    ? pins?.values.find(p => p === "topic:" + row.path)
+    : resolved?.skills.get(row.skill.id ?? row.skill.name);
   const picked = Math.min(selected, Math.max(0, matches.length - 1));
   const listStart = Math.floor(picked / LIST_ROWS) * LIST_ROWS;
 
   useInput((input, key) => {
     if (!active) return;
+    if (note) setNote("");
     if (key.escape) {
       if (detail) setDetail(undefined);
       else if (path) {
@@ -47,6 +55,24 @@ export function SkillPicker({ skills, filter, onClose, active = true }: {
       else if (key.pageDown) setScroll((n) => Math.min(max, n + DETAIL_ROWS));
       else if (key.home) setScroll(0);
       else if (key.end) setScroll(max);
+      return;
+    }
+    if (pins && key.ctrl && (input === "x" || input === "r")) {
+      pins.change(input === "x" ? [] : undefined);
+      setNote(input === "x" ? "Pins cleared" : "Roster preferences restored");
+      return;
+    }
+    if (pins && key.tab) {
+      const row = matches[picked];
+      if (!row) return;
+      const previous = pinOf(row);
+      if (previous) pins.change(pins.values.filter(pin => pin !== previous));
+      else if (pins.values.length >= MAX_SKILL_PINS) setNote(`Unpin a choice first (limit ${MAX_SKILL_PINS}).`);
+      else {
+        const next = "path" in row ? "topic:" + row.path : skillPinFor(row.skill, skills);
+        if (next) pins.change([...pins.values, next]);
+        else setNote("This entry needs a unique name or content ID.");
+      }
       return;
     }
     if (key.upArrow || key.downArrow) {
@@ -109,21 +135,26 @@ export function SkillPicker({ skills, filter, onClose, active = true }: {
 
   return (
     <Box flexDirection="column" marginTop={1} borderStyle="round" borderColor="yellow" paddingX={1}>
-      <Text bold wrap="truncate-end">{`Skills in this room · ${path || "all topics"} · ${count} skill${count === 1 ? "" : "s"}`}</Text>
+      <Text bold wrap="truncate-end">{`${pins ? `Skill pins for ${pins.seat}` : "Skills in this room"} · ${path || "all topics"} · ${count} skill${count === 1 ? "" : "s"}`}</Text>
+      {pins && <Text color="cyan" wrap="truncate-end">{`${pins.values.length}/${MAX_SKILL_PINS} pinned · ${pins.values.join(", ") || "none"}`}</Text>}
+      {pins && <Text dimColor>Tab pin/unpin · Ctrl+X clear · Ctrl+R restore roster</Text>}
+      {note ? <Text color="yellow">{note}</Text> : resolved?.missing.length ? <Text color="yellow" wrap="truncate-end">Unavailable: {resolved.missing.join(", ")}</Text> : null}
+      {summary && <Text wrap="truncate-end">{summary}</Text>}
       <Text wrap="truncate-end">{`Search: ${query}`}<Text inverse> </Text></Text>
       <Text dimColor>{`${matches.length} match${matches.length === 1 ? "" : "es"}${matches.length ? ` · ${listStart + 1}–${Math.min(listStart + LIST_ROWS, matches.length)} shown` : ""} · ↑↓ choose · Enter open · Esc ${path ? "back" : "close"}`}</Text>
       {matches.length ? matches.slice(listStart, listStart + LIST_ROWS).map((row, i) => {
         const index = listStart + i;
+        const marker = pins ? (pinOf(row) ? "[x] " : "[ ] ") : "";
         if ("path" in row) return (
           <Text key={row.path} inverse={index === picked} wrap="truncate-end">
-            {index === picked ? "› " : "  "}<Text color="cyan" bold>{row.path.split("/").at(-1)}/</Text>{` · ${row.count} skill${row.count === 1 ? "" : "s"}`}
+            {index === picked ? "› " : "  "}{marker}<Text color="cyan" bold>{row.path.split("/").at(-1)}/</Text>{` · ${row.count} skill${row.count === 1 ? "" : "s"} · ${row.summary}`}
           </Text>
         );
         const { skill } = row;
         const sources = [...new Set(originsOf(skill).map((o) => o.harness))].join(", ");
         return (
           <Text key={skill.id ?? `${skill.name}:${index}`} inverse={index === picked} wrap="truncate-end">
-            {index === picked ? "› " : "  "}<Text color="yellow">{skillLabel(skill, skills)}</Text>{` · ${sources} · ${skill.description || "No description"}`}
+            {index === picked ? "› " : "  "}{marker}<Text color="yellow">{skillLabel(skill, skills)}</Text>{` · ${sources} · ${skill.description || "No description"}`}
           </Text>
         );
       }) : <Text dimColor>No matching skills. Type another search or press Ctrl+U to clear.</Text>}

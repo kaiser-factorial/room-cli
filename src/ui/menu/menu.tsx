@@ -12,6 +12,7 @@ import TextInput from "ink-text-input";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { defaultProfile, PROFILES, type StartupProfile } from "../../profiles.js";
 import { SkillPicker } from "../tui/skill-picker.js";
+import { defaultSkillPins } from "../../skill-pins.js";
 import type { McpServerEntry, Skill } from "../../discover.js";
 import { humanBytes } from "../../history.js";
 import { DEFAULT_MODERATOR_MODEL } from "../../moderator.js";
@@ -112,6 +113,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   const [resumeDraft, setResumeDraft] = useState<{ id: string; cwd: string; missing: string[]; seats: string[]; roster: SeatConfig[]; hybrid?: boolean }>();
   const [scroll, setScroll] = useState(0);
   const [browsing, setBrowsing] = useState(false);
+  const [pinSeat, setPinSeat] = useState<SeatConfig>();
 
   const finish = (r: MenuResult) => {
     onDone(r);
@@ -183,6 +185,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     space?: () => void;
     cycle?: (dir: 1 | -1) => void;
     tab?: () => void;
+    skills?: () => void;
     hint?: string;
   }
   let title = "";
@@ -215,7 +218,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     ];
   } else if (screen === "configure") {
     title = "Configure room";
-    body = <Text dimColor>Tab on a seat sets its startup profile. * marks a seat override.</Text>;
+    body = <Text dimColor>Tab sets the seat profile · S opens skill pins · * profile override</Text>;
     const cycleDefault = (d: number) => edit({ profile: PROFILES[(PROFILES.indexOf(draft.profile ?? "coding") + d + PROFILES.length) % PROFILES.length] });
     rows = [
       {
@@ -228,16 +231,19 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
         const persona = draft.personas?.[s.name];
         const override = Object.hasOwn(draft.profiles ?? {}, s.name) ? draft.profiles?.[s.name] : undefined;
         const profile = defaultProfile(s, draft);
+        const pinCount = defaultSkillPins(s, draft).length;
         return {
           label: (
             <Text>
               <Text color={on ? "green" : "gray"}>{on ? "[x]" : "[ ]"}</Text>
               {` ${s.name.padEnd(8)} role: ${(ctx.roles.find((r) => r.id === role)?.label ?? "none").padEnd(12)} `}
               <Text color="cyan">{(profile + (override || s.profile ? "*" : "")).padEnd(11)}</Text>
-              {` persona: ${persona ? truncate(persona, 22) : "none"}`}
+              {pinCount ? <Text color="yellow">{` pins ${pinCount}`}</Text> : null}
+              {` persona: ${persona ? truncate(persona, pinCount ? 13 : 20) : "none"}`}
             </Text>
           ),
-          hint: "space in/out · ←→ role · tab profile · enter persona",
+          hint: "space in/out · ←→ role · tab profile · s skill pins · enter persona",
+          skills: () => draft.shareSkills === false ? setNote("Enable sharing in Skills & MCP to use skill pins.") : setPinSeat(s),
           tab: () => {
             const choices: (StartupProfile | undefined)[] = [undefined, ...PROFILES];
             const next = choices[(choices.indexOf(override) + 1) % choices.length];
@@ -481,7 +487,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   const top = Math.max(0, Math.min(scroll, viewLines.length - page));
 
   useInput((input, k) => {
-    if (browsing) return;
+    if (browsing || pinSeat) return;
     if (editing) {
       if (k.escape) setEditing(undefined);
       return;
@@ -498,6 +504,7 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
     else if (k.downArrow) setCursor((c) => (c + 1) % rows.length);
     else if (k.return) rows[cursor]?.enter?.();
     else if (k.tab) rows[cursor]?.tab?.();
+    else if (input.toLowerCase() === "s" && !k.ctrl && !k.meta) rows[cursor]?.skills?.();
     else if (input === " ") (rows[cursor]?.space ?? rows[cursor]?.enter)?.();
     else if (k.leftArrow) rows[cursor]?.cycle?.(-1);
     else if (k.rightArrow) rows[cursor]?.cycle?.(1);
@@ -506,6 +513,15 @@ export function Menu({ ctx, onDone }: { ctx: MenuContext; onDone: (r: MenuResult
   });
 
   if (browsing) return <SkillPicker skills={ctx.skills} filter={{}} onClose={() => setBrowsing(false)} />;
+  if (pinSeat) return <SkillPicker skills={ctx.skills} filter={{}} onClose={() => setPinSeat(undefined)} pins={{
+    seat: pinSeat.name,
+    values: defaultSkillPins(pinSeat, draft),
+    change: values => {
+      const skillPins = { ...draft.skillPins, [pinSeat.name]: values ?? [] };
+      if (!values) delete skillPins[pinSeat.name];
+      edit({ skillPins });
+    },
+  }} />;
   if (screen === "view" && picked) {
     return (
       <Box flexDirection="column">

@@ -70,7 +70,7 @@ describe("native startup by adapter", () => {
   it("names the managed server in instructions, even for renamed seats", () => {
     const seat = launch({ name: "artist", command: "pool" });
     const options = { seat, seats: [seat], skills: 10, topics: "design, game", human: "Operator", promptsForwarded: true };
-    for (const agent of ["hermes-agent", "pool-acp"]) {
+    for (const agent of ["hermes-agent", "pool-acp", "@agentclientprotocol/codex-acp"]) {
       const server = managedServer(seat, agent);
       const text = buildPreamble({ ...options, tools: true, server });
       expect(text).toContain("mcp__roomseat__skills");

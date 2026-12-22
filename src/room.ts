@@ -5,7 +5,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { ConfigError, validateSeatName } from "./config.js";
+import { ConfigError, parseSkillPins, validateSeatName } from "./config.js";
+import { resolveSkillPins, type SkillPins } from "./skill-pins.js";
 import {
   midMerge,
   runCheck,
@@ -51,7 +52,8 @@ import { replyId, resolveReply, type WakeEvent } from "@kaiser-factorial/room-pr
 import { RoomMcp, type RoomTools } from "./server/mcp.js";
 import { Hub, checkHubBinding } from "./hub/hub.js";
 import { processStart, recordRoom } from "./history.js";
-import { describeSkills, resolveTopicSkill, topicSummary } from "./skill-tree.js";
+import { describeSkills, resolveTopicSkill, topicOf, topicSummary } from "./skill-tree.js";
+import { readSkillBody } from "./skills.js";
 import { harnessOf, readSkill, searchSkills, type McpServerEntry, type Skill } from "./discover.js";
 import { SkillLibrary } from "./skill-library.js";
 import { moderatorFor, type LimitCase, type Moderator, type Verdict } from "./moderator.js";
@@ -85,6 +87,7 @@ export interface RoomOptions {
   seats: SeatConfig[];
   /** Explicit per-launch choices (CLI or room file), including on resume. */
   profileOverrides?: Record<string, StartupProfile>;
+  skillPinOverrides?: SkillPins;
   human: string;
   ui: RoomUI;
   /** Where the transcript and state live. Default: `<cwd>/.room/<name>`. */
@@ -147,6 +150,7 @@ export interface RoomState {
   /** Roles set with `/role`, over the roster's. `null`: no role. */
   roles?: Record<string, string | null>;
   profiles?: Record<string, StartupProfile>;
+  skillPins?: SkillPins;
   /** The lineup, in roster order, as last opened. `room resume` reopens it. */
   seats?: string[];
   cursors: Record<string, number>;
@@ -348,6 +352,7 @@ export class Room {
           cap: previous?.cap,
           roles: previous?.roles,
           profiles: previous?.profiles,
+          skillPins: previous?.skillPins,
           seats: previous?.seats,
           cursors: {},
           sessions: {},
@@ -358,13 +363,18 @@ export class Room {
     this.state.contextIds ??= {};
     const profiles = new Map(Object.entries(this.state.profiles ?? {}));
     const overrides = new Map(Object.entries(opts.profileOverrides ?? {}));
+    const savedPins = new Map(Object.entries(this.state.skillPins ?? {}));
+    const explicitPins = new Map(Object.entries(opts.skillPinOverrides ?? {}));
     const seats = opts.seats.map(seat => {
       const profile = overrides.get(seat.name) ?? profiles.get(seat.name) ?? seat.profile ?? "coding";
       if (!PROFILES.includes(profile)) throw new ConfigError(`Unknown startup profile for ${seat.name}`);
       profiles.set(seat.name, profile);
-      return { ...seat, profile };
+      const skillPins = parseSkillPins(explicitPins.get(seat.name) ?? savedPins.get(seat.name) ?? seat.skillPins ?? [], `${seat.name} skill pins`);
+      savedPins.set(seat.name, skillPins);
+      return { ...seat, profile, skillPins };
     });
     this.state.profiles = Object.fromEntries(profiles);
+    this.state.skillPins = Object.fromEntries(savedPins);
     this.opts = { ...opts, seats };
     this.state.mode ??= "sequential";
     if (opts.auto) this.state.auto = true;
@@ -729,6 +739,13 @@ export class Room {
           seat.useMcp({ ...this.mcp.endpoint(config.name), name: server },
             extras.filter(e => e.name !== server && (includeOwn || e.harness !== mine)));
           this.withTools.set(config.name, server);
+        }
+        if (config.skillPins?.length) {
+          const { missing } = this.skillPinsFor(config.name);
+          if (!this.withTools.has(config.name) || !this.sharedSkills.length)
+            ui.status(`${config.name}: skill pins inactive (no shared Room skill tools)`);
+          else if (missing.length)
+            ui.status(`${config.name}: unavailable or ambiguous skill pins skipped: ${missing.join(", ")}. Check /skills or use an exact ID.`);
         }
         // A reopened room: reattach to the seat's saved session, or start fresh and replay.
         const saved = this.state.sessions[config.name];
@@ -1453,6 +1470,7 @@ export class Room {
       wake: this.state.wake,
       skills: this.withTools.has(name) ? this.sharedSkills.length : 0,
       topics: this.withTools.has(name) ? topicSummary(this.sharedSkills) : undefined,
+      skillHints: this.withTools.has(name) ? this.skillPinsFor(name).hints : undefined,
     });
     // A resumed seat keeps the instructions its session began with; when the room's have changed since, it gets the new ones.
     // Hashed without the skill count, which moves whenever a skill is installed anywhere.
@@ -2016,6 +2034,10 @@ export class Room {
 
   get sharedSkills(): Skill[] { return this.opts.skillLibrary?.active ?? this.opts.skills ?? []; }
 
+  private skillPinsFor(name: string) {
+    return resolveSkillPins(this.sharedSkills, this.configOf(name).skillPins ?? []);
+  }
+
   // ---- shared coordination, backed by the native transcript ----
 
   private people(): Person[] {
@@ -2092,8 +2114,17 @@ export class Room {
       status: (seat) => this.status(seat),
       show: (seat, args) => this.show(args),
       diff: (seat, args) => this.diffFor(seat, args.seat ?? seat),
-      skills: (_seat, args) => describeSkills(this.sharedSkills, args),
-      skill: (_seat, name, source) => readSkill(resolveTopicSkill(this.sharedSkills, name, source)),
+      skills: (seat, args) => {
+        const pins = this.skillPinsFor(seat);
+        const listing = describeSkills(this.sharedSkills, args, pins.skills);
+        if (args.path || args.query || args.summary || args.harness || args.marketplace || args.offset) return listing;
+        const hints = pins.hints;
+        return hints.length ? `${hints.join("\n")}\n${listing}` : listing;
+      },
+      skill: (_seat, name, source, details) => {
+        const skill = resolveTopicSkill(this.sharedSkills, name, source);
+        return details ? readSkill(skill) : `${skill.name} · ${topicOf(skill)} (${skill.harness})\n\n${readSkillBody(skill)}`;
+      },
       skillMarket: (_seat, args) => {
         const found = this.skillLibrary.market(args);
         const packages = this.skillLibrary.packages(args).slice(args.offset ?? 0, (args.offset ?? 0) + 20);

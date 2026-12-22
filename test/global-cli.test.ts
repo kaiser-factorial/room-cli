@@ -29,7 +29,7 @@ it("prints one managed resume hint after close and works from another project", 
   const env = { ...process.env, ROOM_CONFIG_DIR: config, OPENROUTER_API_KEY: "" };
   const run = (cwd: string, command: string, ref?: string, input = "/q\n") => execFileSync(
     TSX,
-    [BIN, "--roster", roster, command, ...(ref ? [ref] : ["claude"]), "--no-git", "--cwd", cwd],
+    [BIN, "--roster", roster, command, ...(ref ? [ref] : ["claude", "--pin-skill", "claude=topic:design", "--pin-skill", "claude=pdf"]), "--no-git", "--cwd", cwd],
     { cwd, env, input, encoding: "utf8", timeout: 30_000 },
   );
 
@@ -52,6 +52,8 @@ it("prints one managed resume hint after close and works from another project", 
   expect(second).toContain(`Resume with: room resume ${id}`);
   const resumed = resolveManagedRoom(id, env)!;
   expect(resumed.episodes.map((e) => e.cwd)).toEqual([realpathSync(a), realpathSync(b)]);
+  for (const episode of resumed.episodes)
+    expect(JSON.parse(readFileSync(join(episode.stateDir, "state.json"), "utf8")).skillPins).toEqual({ claude: ["topic:design", "pdf"] });
   expect(readFileSync(join(config, "rooms", id, "transcript.jsonl"), "utf8")).toContain(`Working project changed from ${realpathSync(a)} to ${realpathSync(b)}`);
 }, 70_000);
 

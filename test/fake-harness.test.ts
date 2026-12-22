@@ -283,6 +283,19 @@ describe("Room against fake harnesses", () => {
     return u;
   }
 
+  it("labels an untitled approval with its matching call for the human without granting a title rule", async () => {
+    const cwd = tmp("permission");
+    const u = ui(["deny"]);
+    const seat = fakeAcpSeat("test", ["--untitled-permission"], tmp("state"), { allow: ["Edit demo.txt"] });
+    const room = await Room.open({ name: "permission", cwd, seats: [seat], human: "Operator", ui: u, git: false });
+    try {
+      await room.start();
+      await room.say("@test >> edit demo.txt hello");
+      expect(u.asked).toEqual(["test: Edit demo.txt"]);
+      expect(existsSync(join(cwd, "demo.txt"))).toBe(false);
+    } finally { await room.stop(); }
+  }, 30_000);
+
   it("runs a discussion, a hand-off, and an approved edit that is committed under the seat's name", async () => {
     const cwd = tmp("repo");
     const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd, encoding: "utf8" }).trim();

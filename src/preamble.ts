@@ -49,6 +49,7 @@ export interface PreambleOptions {
   /** How many skills the room shares through its `skills` tool. */
   skills?: number;
   topics?: string;
+  skillHints?: string[];
 }
 
 /** The web app's role presets, as `/role` lists them. */
@@ -97,8 +98,10 @@ function coordination(o: PreambleOptions): string {
   const prefix = grok ? `${server}__` : `mcp__${server}__`;
   const skills = o.skills ? [
     `The room also shares ${o.skills} skill${o.skills === 1 ? "" : "s"}.`,
+    o.skillHints?.length ? `Your optional preferences\n${o.skillHints.join("\n")}` : "",
     o.topics ? `Room skill topics (path) · ${o.topics}` : "",
     `Open a known name, topic/name or ID with \`${prefix}skill({name:string,source?:string})\`. Browse with \`${prefix}skills({path?:string,query?:string})\`.`,
+    `For topics only, pass \`summary:true\` to \`${prefix}skills\`.`,
     grok ? "Call via `use_tool` (`search_tool` if needed)." : "Use tool search if deferred.",
   ].filter(Boolean).join("\n") : "";
   if (o.seat.profile === "discussion" || o.seat.profile === "review") return [

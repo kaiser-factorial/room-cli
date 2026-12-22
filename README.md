@@ -61,8 +61,8 @@ and pnpm does not run it anyway; the room points it at your own `agy`.
   setup**, or **Configure room**. Default and last setup show their seats.
   Both start a new conversation; use Past rooms to resume an existing one.
 - **Configure room**, inside Start room, shows your name and roster. On a
-  seat, press Space to toggle it, ←→ for its role, Tab for its startup profile
-  and Enter for its persona. Choose the default startup profile, wake policy,
+  seat, press Space to toggle it, ←→ for its role, Tab for its startup profile,
+  **S** for skill pins and Enter for its persona. Choose the default startup profile, wake policy,
   wake cap and terminal style below the seats.
   **Start room** uses these choices for this room. **Save as default** also
   makes them your defaults. Back or Esc discards changes you haven't saved.
@@ -82,7 +82,7 @@ uses your defaults; flags still override them.
 
 The last setup is saved separately in `~/.config/room/last-room.toml` when
 a room finishes starting through the menu or `room start` / `room resume`.
-It keeps the selected seats, profiles, roles, personas, and menu preferences without
+It keeps the selected seats, profiles, skill pins, roles, personas and menu preferences without
 changing your defaults. It appears after the first launch with this version;
 older transcripts do not contain a complete setup snapshot. On first use,
 choose Start room → Configure room to select your seats.
@@ -170,6 +170,50 @@ additional name has a Hermes source in the active Room catalog. If an
 entry is missing or a platform is already selected, Hermes keeps its usual
 platform. Global exclusions and Hermes’s essential skills still apply.
 
+### Per-seat skill pins
+
+Give each native seat up to five optional shortcuts into the active Room
+catalog. The first message includes the selected topic paths and skill
+selectors. Descriptions stay in the browser and instructions load when the
+seat opens an entry. Pins grant no permissions and leave the rest of the
+catalog available. These preferences apply to seats with managed Room skill
+tools. Connected external chats keep their own startup context.
+
+In **Start room → Configure room**, highlight a seat and press **S**.
+Use ↑↓ to select a topic or skill, **Tab** to pin or unpin it, **Enter** to
+explore and **Esc** to go back. Type to search. **Ctrl+X** clears all pins
+for that seat and **Ctrl+R** restores its roster choices. Return to the
+configuration to start the room or save the choices as defaults. Use
+`/seats` to inspect the configured pins in a running room.
+
+The same choices work with `start`, `resume` and `acp`. For example, in
+a room with a skill named `frontend-design` you could use
+
+```sh
+room start grok claude --profile review \
+  --pin-skill grok=topic:engineering/testing \
+  --pin-skill claude=topic:design/interface \
+  --pin-skill claude=frontend-design
+room resume <room-id> --pin-skill claude=
+```
+
+The first flag for a seat replaces its previous choices. Repeat the flag
+to add another, or supply an empty value to clear them. A room file can
+provide the same table as `~/.config/room/config.toml`.
+
+```toml
+[skillPins]
+grok = ["topic:engineering/testing"]
+claude = ["topic:design/interface", "frontend-design"]
+```
+
+The order is launch flags, room file, saved conversation, per-seat defaults,
+then `skillPins = [...]` on the roster's `[[seats]]` entry. Empty lists
+override inherited choices. Use `topic:` for topics. For individual skills
+use a unique name, full topic/name or exact content ID. The picker uses
+IDs for name collisions. Room skips unavailable or ambiguous pins with
+a startup notice and keeps the choices for a future compatible workspace.
+
 ### Shared skills and MCP servers
 
 Room shares **active native skills**, on demand through its MCP server. It reads
@@ -193,6 +237,8 @@ The human can manage skills during a room:
 
 ```text
 /skills                                 # browse topics
+/skills --summary                       # just topic descriptions and counts
+/skills --summary --path engineering    # preview a branch without opening skills
 /skills --path engineering/testing       # go to a topic
 /skills pdf                              # search all active Room skills
 /skill pdf --source hermes               # read a particular source
@@ -239,6 +285,14 @@ Every add/import deduplicates automatically. `add <package-id>` also works when
 the package has exactly one skill; otherwise it lists the skills for selection.
 
 Native seats with Room MCP get a count and up to ten topic names at startup.
+For an overview, request `skills({"summary":true})`. To explore one branch
+without listing its individual skills, use
+`skills({"path":"engineering","summary":true})`. Room marks subtopics that
+contain a skill pinned for the calling seat. It uses the seat's connection
+to resolve pins. A summary respects the active filters and uses built-in
+topic descriptions or the current catalog's child topics and short
+descriptions. Generating it takes no model call and reads no skill bodies.
+
 `skills({})` shows up to eight entries per page. Follow a returned path with
 `skills({"path":"game"})` or search directly with `skills({"query":"assets"})`.
 Search respects `path`, `harness` and `marketplace`. Use `offset` for the
@@ -252,8 +306,11 @@ For a known entry, go directly to `skill({"name":"game/art/game-assets"})`.
 The full topic must match. Names and IDs still work, and an exact registered
 name containing slashes takes precedence. Room resolves these labels in
 the active catalog only. A harness may still require tool discovery before
-making the call. Hermes and Pool register the managed endpoint as `roomseat`
-to distinguish it from an existing hosted `room` connection.
+making the call. Codex ACP, Hermes and Pool (including Laguna) register
+the managed endpoint as `roomseat` to distinguish it from an existing hosted
+`room` connection. The skill reader returns the instructions with a compact
+header by default. Request `skill({"name":"frontend-design","details":true})` for
+source selectors, local paths and supporting files.
 
 Coding seats also get read-only `skill_market` search. A human command
 activates a marketplace skill. Basic CLI seats without a Room MCP

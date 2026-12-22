@@ -58,7 +58,7 @@ export const ROOM_COMMANDS: SlashCommand[] = [
   { name: "/stop", args: "<seat>", description: "Cancel a seat's background work" },
   { name: "/perm", args: "<seat> [allow|ask|deny <pattern>]", description: "Show a seat's policy or add a rule" },
   { name: "/unperm", args: "<seat> <pattern>", description: "Remove a permission rule" },
-  { name: "/skills", args: "[query] [--path topic] [--harness name]", description: "Browse active skills by topic or search" },
+  { name: "/skills", args: "[query] [--path topic] [--summary] [--harness name]", description: "Browse topics, preview summaries or search active skills" },
   { name: "/skill", args: "<name|id> [--source source]", description: "Read a skill; select a source when names overlap" },
   { name: "/skill-market", args: "[query|add name] [--harness name]", description: "Search marketplaces; --sources, --marketplace, --refresh" },
   { name: "/skill-import", args: "[harness]", description: "Import active native skills; check alignment with Room" },
@@ -220,6 +220,8 @@ export async function runCommand(room: Room, text: string, out: CommandOutput, o
           (room.background.has(name) ? "  (background)" : "");
         const u = room.usageOf(name);
         out(`  ${name.padEnd(8)} mode ${mode.padEnd(12)} session ${room.state.sessions[name] ?? "-"}  profile ${room.configOf(name).profile}${u ? `  context ${contextLine(u)}` : ""}${benched}`);
+        const pins = room.configOf(name).skillPins;
+        if (pins?.length) out(`    skill pins · ${pins.join(", ")}`);
       }
       if (room.queued.length) out(`  next: ${room.queued.join(" → ")}`);
       out(`  wake ${room.wakeSummary} · seat-to-seat cap ${room.cap ?? "off"} · moderator ${room.moderator?.label ?? "off"}`);

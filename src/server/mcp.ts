@@ -29,8 +29,8 @@ export interface RoomTools {
   status(seat: string): string;
   show(seat: string, args: { id?: number; from?: string; last?: number; before?: number; after?: number; limit?: number }): string;
   diff(seat: string, args: { seat?: string }): Promise<string>;
-  skills(seat: string, args: { path?: string; details?: boolean; query?: string; harness?: string; marketplace?: string; offset?: number }): string;
-  skill(seat: string, name: string, source?: string): string;
+  skills(seat: string, args: { path?: string; summary?: boolean; details?: boolean; query?: string; harness?: string; marketplace?: string; offset?: number }): string;
+  skill(seat: string, name: string, source?: string, details?: boolean): string;
   skillMarket(seat: string, args: { query?: string; harness?: string; marketplace?: string; offset?: number }): string;
 }
 
@@ -90,16 +90,18 @@ export const TOOLS = [
       "Browse active Room skills by topic. Start empty, follow a returned path or search with query. Up to 8 entries per page. Use skill to read one entry.",
     inputSchema: { type: "object", properties: {
       path: { type: "string", description: "Topic path from skills" },
+      summary: { type: "boolean", description: "Topic summaries and counts only, without skill listings" },
       details: { type: "boolean", description: "Include exact IDs and source selectors" },
       query: { type: "string" }, harness: { type: "string" }, marketplace: { type: "string" }, offset: { type: "integer", minimum: 0 },
     } },
   },
   {
     name: "skill",
-    description: "Read one active Room skill and list its supporting files. Human limits still apply.",
+    description: "Read one active Room skill. Human limits still apply.",
     inputSchema: { type: "object", properties: {
       name: { type: "string", description: "Name, full topic/name (e.g. game/audio/speaker-check) or content ID" },
       source: { type: "string", description: "Source selector from search, or harness if unambiguous" },
+      details: { type: "boolean", description: "Include paths, sources and supporting files" },
     }, required: ["name"] },
   },
   {
@@ -122,7 +124,6 @@ const brief: Record<string, string> = {
   show: "Full entries and tool calls by ID or page.",
   diff: "Unlanded changes by seat (default self), or shared working changes.",
   skills: "Browse Room topics, follow path or search by query. Up to 8 per page.",
-  skill: "Read one active Room skill. Human limits still apply.",
 };
 
 export function toolsForProfile(profile: StartupProfile) {
@@ -260,15 +261,17 @@ export class RoomMcp {
       case "diff":
         return this.tools.diff(seat, { seat: str(a.seat) });
       case "skills":
+        if (a.summary !== undefined && typeof a.summary !== "boolean") throw new Error("summary needs a boolean");
         if (a.path !== undefined && typeof a.path !== "string") throw new Error("path needs a topic name");
         if (a.offset !== undefined && (!Number.isSafeInteger(a.offset) || Number(a.offset) < 0)) throw new Error("offset needs a nonnegative integer");
-        return this.tools.skills(seat, { path: str(a.path), details: a.details === true, query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
+        return this.tools.skills(seat, { path: str(a.path), summary: a.summary === true, details: a.details === true, query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
       case "skill_market":
         return this.tools.skillMarket(seat, { query: str(a.query), harness: str(a.harness), marketplace: str(a.marketplace), offset: num(a.offset) });
       case "skill": {
         const name = str(a.name);
         if (!name) throw new Error("skill needs a name (the skills tool lists them)");
-        return this.tools.skill(seat, name, str(a.source));
+        if (a.details !== undefined && typeof a.details !== "boolean") throw new Error("details needs a boolean");
+        return this.tools.skill(seat, name, str(a.source), a.details === true);
       }
       default:
         throw new Error(`no tool ${name}`);

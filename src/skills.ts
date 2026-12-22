@@ -179,10 +179,14 @@ export function resolveSkill(all: Skill[], name: string, source?: string): Skill
   const o = source ? originsOf(s).find(o => sourceMatches(o, source))! : originsOf(s)[0];
   return { ...s, harness: o.harness, dir: o.dir, ...(basename(o.file) === "SKILL.md" ? { file: undefined } : { file: o.file }) };
 }
-export function readSkill(s: Skill, maxFiles = 50): string {
+export function readSkillBody(s: Skill): string {
   const body = readFileSync(skillFile(s));
   if (s.digest && digest(body) !== s.digest)
     throw new Error(`Skill ${s.name} changed on disk; refresh/import its source before reading it.`);
+  return body.toString("utf8").trim();
+}
+export function readSkill(s: Skill, maxFiles = 50): string {
+  const body = readSkillBody(s);
   const files: string[] = [];
   const seen = new Set<string>();
   const walk = (dir: string, depth: number) => {
@@ -206,7 +210,7 @@ export function readSkill(s: Skill, maxFiles = 50): string {
   };
   if (!s.file)
     walk(s.dir, 0);
-  return [`${s.kind === "command" ? "Command" : "Skill"} ${s.name} (from ${s.harness}), in ${s.dir}:`, `Sources: ${originsOf(s).map(o => `${o.id} → ${o.file}`).join("; ")}`, "", body.toString("utf8").trim(), files.length ? `\nFiles beside it (read them from ${s.dir}):\n${files.map(f => `- ${f}`).join("\n")}` : ""].join("\n");
+  return [`${s.kind === "command" ? "Command" : "Skill"} ${s.name} (from ${s.harness}), in ${s.dir}:`, `Sources: ${originsOf(s).map(o => `${o.id} → ${o.file}`).join("; ")}`, "", body, files.length ? `\nFiles beside it (read them from ${s.dir}):\n${files.map(f => `- ${f}`).join("\n")}` : ""].join("\n");
 }
 export interface SkillFilter {
   /** Topic labels inside the shared catalog, never a filesystem path. */

@@ -66,5 +66,7 @@ export function managedStartup(seat: SeatConfig, skills: Skill[] | undefined, cw
  * The community agy print adapter ignores ACP session servers altogether. */
 export function managedServer(seat: SeatConfig, agentName?: string): "room" | "roomseat" | undefined {
   if (basename(seat.command) === "antigravity-acp" && agentName === "Antigravity") return undefined;
-  return agentName === "hermes-agent" || agentName === "pool-acp" ? "roomseat" : "room";
+  // codex-acp removes session servers whose names already occur in a config layer.
+  return agentName === "hermes-agent" || agentName === "pool-acp" || agentName === "@agentclientprotocol/codex-acp"
+    ? "roomseat" : "room";
 }

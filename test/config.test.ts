@@ -1,9 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { applyRoomFile, ConfigError, defaultRoster, parseRoster, pickSeats, profileOverrides, readProfiles } from "../src/config.js";
+import { applyRoomFile, ConfigError, defaultRoster, parseRoster, pickSeats, profileOverrides, readProfiles, readSkillPins, skillPinOverrides } from "../src/config.js";
+import { defaultSkillPins } from "../src/skill-pins.js";
 import { defaultProfile } from "../src/profiles.js";
 import { EXIT, worst } from "../src/exit-codes.js";
 
 describe("parseRoster", () => {
+  it("scopes skill pins by seat, validates selectors and supports explicit clears", () => {
+    const seats = parseRoster('[[seats]]\nname="a"\ncommand="x"\nskillPins=["topic:design"]\n[[seats]]\nname="b"\ncommand="x"', "test");
+    const file = { skillPins: readSkillPins({ a: ["topic:writing"], b: ["demo"], other: ["pdf"] }, "test") };
+    expect(defaultSkillPins(seats[0], {})).toEqual(["topic:design"]);
+    expect(defaultSkillPins(seats[0], { skillPins: { a: [] } })).toEqual([]);
+    expect(applyRoomFile(seats, file)[0].skillPins).toEqual(["topic:writing"]);
+    expect(skillPinOverrides(seats, ["a=topic:game/audio", "a=game/audio/preview", "a=game/audio/preview"], file))
+      .toEqual({ a: ["topic:game/audio", "game/audio/preview"], b: ["demo"] });
+    expect(skillPinOverrides(seats, ["a="], file)).toEqual({ a: [], b: ["demo"] });
+    for (const bad of ["no-seat", "other=pdf", "a=topic:", "a=topic:Upper", "a=../path", "a=/outside", "a=feed\nme", "a=two words"])
+      expect(() => skillPinOverrides(seats, [bad])).toThrow(ConfigError);
+    expect(() => readSkillPins({ a: "pdf" }, "test")).toThrow(/skillPins.a/);
+    expect(() => readSkillPins({ a: ["a", "b", "c", "d", "e", "f"] }, "test")).toThrow(/up to 5/);
+  });
+
   it("validates startup choices and prioritizes specific seats within each layer", () => {
     const seats = parseRoster('[[seats]]\nname="a"\ncommand="x"\nprofile="review"\n[[seats]]\nname="b"\ncommand="x"', "test");
     expect(defaultProfile(seats[0], { profile: "discussion" })).toBe("review");

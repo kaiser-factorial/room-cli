@@ -38,6 +38,17 @@ describe("settings and secrets", () => {
     expect(() => loadSettings(env)).toThrow(/skillCategories/);
   });
 
+  it("preserves named shortcuts and explicit empty lists in defaults and the last setup", () => {
+    const env = { ROOM_CONFIG_DIR: tmp("pins") };
+    const preferences = { skillPins: { claude: ["topic:game", "demo-test"], grok: [] } };
+    const path = saveSettings(preferences, env);
+    expect(loadSettings(env)).toMatchObject(preferences);
+    saveLastSetup(preferences, env);
+    expect(loadLastSetup(env)).toMatchObject(preferences);
+    writeFileSync(path, '[skillPins]\nclaude = ["topic:../private"]');
+    expect(() => loadSettings(env)).toThrow(/skillPins.claude/);
+  });
+
   it("keeps Claude startup preferences local to Room and requires exact plugin IDs", () => {
     const env = { ROOM_CONFIG_DIR: tmp("cfg") } as NodeJS.ProcessEnv;
     const claudeStartup = { skipPlugins: ["example@local"], roomMcpOnly: true, skillDescriptionChars: 120 };
@@ -853,6 +864,31 @@ describe("the menu", () => {
   const tick = () => new Promise((r) => setTimeout(r, 30));
   const DOWN = "\u001b[B";
   const RIGHT = "\u001b[C";
+
+  it("configures pins by seat through the topic tree, including clear and restore", async () => {
+    const { c, saved } = ctx({ settings: { seats: ["claude"] }, roster: [{ ...roster[0], skillPins: ["topic:writing"] }, roster[1]] });
+    const r = render(<Menu ctx={c} onDone={() => {}} />);
+    const type = async (...keys: string[]) => {
+      for (const key of keys) { r.stdin.write(key); await tick(); }
+    };
+    await tick();
+    await type("\r", DOWN, DOWN, "\r", DOWN, "s");
+    expect(r.lastFrame()).toContain("Skill pins for claude");
+    expect(r.lastFrame()).toContain("1/5 pinned");
+    await type("\u0018");
+    expect(r.lastFrame()).toContain("0/5 pinned");
+    await type("\u0012");
+    expect(r.lastFrame()).toContain("1/5 pinned");
+    await type("\r", "\t", "\r", "\t");
+    expect(r.lastFrame()).toContain("3/5 pinned");
+    await type("\u001b", "\u001b", "\u001b");
+    expect(r.lastFrame()).toContain("pins 3");
+    expect(saved).toHaveLength(0);
+    await type(DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, "\r");
+    expect(saved[0]).toMatchObject({ skillPins: { claude: ["topic:writing", "topic:writing/files", "pdf"] } });
+    expect(c.roster[0].skillPins).toEqual(["topic:writing"]);
+    r.unmount();
+  });
 
   it("first run: start opens choices, configure can save defaults and then launch them", async () => {
     let result: MenuResult | undefined;

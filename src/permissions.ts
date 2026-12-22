@@ -87,7 +87,7 @@ export function makeDecider(hooks: DeciderHooks): PermissionDecider {
       if (action === "deny") hooks.log?.(`[${req.seat}] deny by policy: ${oneLine(req.title)}`);
       return optionFor(req, action);
     }
-    const choice = await hooks.askHuman(req);
+    const choice = await hooks.askHuman(req.displayTitle ? { ...req, title: req.displayTitle } : req);
     switch (choice) {
       case "allow":
         return optionFor(req, "allow");

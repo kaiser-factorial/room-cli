@@ -35,6 +35,7 @@ import { sanitizeForTerminal } from "../ui/repl.js";
 export interface AcpServerOptions {
   seats: SeatConfig[];
   profileOverrides?: Record<string, StartupProfile>;
+  skillPinOverrides?: Record<string, string[]>;
   /** Resolve the selected seats against the editor's current project roster. */
   resolveSeats?: (cwd: string) => SeatConfig[];
   human: string;
@@ -155,6 +156,7 @@ export function serveAcp(stream: acp.Stream, opts: AcpServerOptions): AcpServer 
         managed: { id: saved.id },
         seats,
         profileOverrides: opts.profileOverrides,
+        skillPinOverrides: opts.skillPinOverrides,
         human: opts.human,
         ui,
         git: opts.git,

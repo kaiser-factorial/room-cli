@@ -13,7 +13,8 @@ import readline from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { Command } from "commander";
-import { applyRoomFile, ConfigError, loadRoomFile, loadRoster, pickSeats, profileOverrides } from "../src/config.js";
+import { applyRoomFile, ConfigError, loadRoomFile, loadRoster, pickSeats, profileOverrides, skillPinOverrides } from "../src/config.js";
+import { defaultSkillPins } from "../src/skill-pins.js";
 import { defaultProfile } from "../src/profiles.js";
 import { runDoctor, type DoctorRow } from "../src/doctor.js";
 import { EXIT } from "../src/exit-codes.js";
@@ -156,6 +157,7 @@ interface StartOptions {
   tui?: boolean;
   role?: string[];
   profile?: string[];
+  pinSkill?: string[];
   session?: string[];
   inPlace?: boolean;
   wake?: string;
@@ -167,6 +169,8 @@ interface StartOptions {
 
 function startupOptions(cmd: Command): Command {
   return cmd.option("--profile <[seat=]name>", "startup profile (coding, review, discussion). Repeat for overrides, e.g. --profile review --profile claude=coding",
+    (value: string, prior: string[] = []) => [...prior, value])
+    .option("--pin-skill <seat=selector>", "prefer a skill or topic, e.g. grok=topic:design or grok=pdf. Repeat to add, use grok= to clear",
     (value: string, prior: string[] = []) => [...prior, value]);
 }
 
@@ -272,6 +276,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
     managed: managedId ? { id: managedId } : undefined,
     seats,
     profileOverrides: profiles,
+    skillPinOverrides: withConfig(() => skillPinOverrides(lineupSeats, opts.pinSkill, file)),
     human: opts.human ?? saved.human ?? "Corina",
     git: opts.git ? undefined : false,
     desks: opts.desks,
@@ -302,6 +307,7 @@ async function runRoom(name: string, lineupSeats: SeatConfig[], opts: StartOptio
       human: base.human,
       roles: Object.fromEntries(seats.filter((s) => s.role).map((s) => [s.name, s.role!])),
       profiles: Object.fromEntries(seats.map(s => [s.name, room.configOf(s.name).profile ?? "coding"])),
+      skillPins: Object.fromEntries(seats.map(s => [s.name, room.configOf(s.name).skillPins ?? []])),
       wake: room.state.wake ?? "all",
       cap: room.state.cap === null ? "off" : (room.state.cap ?? 6),
       moderator,
@@ -363,7 +369,7 @@ function settingRoles(seats: SeatConfig[], saved: Settings): string[] {
 /** Apply local defaults without mutating the roster. */
 function withSeatDefaults(seats: SeatConfig[], saved: Settings): SeatConfig[] {
   return seats.map((seat) => {
-    const s = { ...seat, profile: defaultProfile(seat, saved) };
+    const s = { ...seat, profile: defaultProfile(seat, saved), skillPins: defaultSkillPins(seat, saved) };
     const p = saved.personas?.[s.name];
     return p ? { ...s, prompt: [s.prompt, p].filter(Boolean).join("\n\n") } : s;
   });
@@ -606,6 +612,7 @@ roomOptions(
   const name = opts.name ?? freshManagedName(cwd);
   const seats = lineup(names, opts.roomFile, [], cwd);
   withConfig(() => profileOverrides(seats, opts.profile));
+  withConfig(() => skillPinOverrides(seats, opts.pinSkill));
   if (opts.hybrid || opts.hybridAs !== undefined) checkHubBinding(opts.hybridAs ?? name, null);
   const saved = createManagedRoom(cwd, name);
   if (!opts.name && name !== "main") console.error(`room: opening a new room, "${name}" (room resume <id> continues an old one)`);
@@ -642,9 +649,11 @@ startupOptions(program.command("acp [seats...]"))
       const selected = lineup(names, opts.roomFile, [], cwd);
       return withSeatDefaults(withRoles(selected, settingRoles(selected, saved)), saved);
     };
+    const file = opts.roomFile ? withConfig(() => loadRoomFile(opts.roomFile!)) : undefined;
     const server = serveAcp(stream, {
       seats: seatsFor(process.cwd()),
-      profileOverrides: withConfig(() => profileOverrides(seats, opts.profile, opts.roomFile ? loadRoomFile(opts.roomFile) : undefined)),
+      profileOverrides: withConfig(() => profileOverrides(seats, opts.profile, file)),
+      skillPinOverrides: withConfig(() => skillPinOverrides(seats, opts.pinSkill, file)),
       resolveSeats: seatsFor,
       human: opts.human ?? saved.human ?? "Corina",
       skillLibrary: await SkillLibrary.open({ enabled: saved.shareSkills !== false, categories: saved.skillCategories }),

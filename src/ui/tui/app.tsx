@@ -192,6 +192,7 @@ export function App({ store, human, room, seats, roster, watchPosts, flags, onSu
     if (skills && /^\/skills(?:\s|$)/.test(text.trim())) {
       try {
         const parsed = parseSkillArguments(text.trim().split(/\s+/).slice(1));
+        if (parsed.summary) return onSubmit(text);
         setSkillFilter({ ...parsed.filter, query: parsed.rest.join(" ") });
       } catch (err) {
         store.status((err as Error).message);

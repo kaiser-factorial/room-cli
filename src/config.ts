@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { parse } from "smol-toml";
 import type { SeatConfig } from "./seat/types.js";
 import { PROFILES, type ProfileSettings, type StartupProfile } from "./profiles.js";
+import { defaultSkillPins, MAX_SKILL_PINS, validSkillPin, type SkillPins } from "./skill-pins.js";
 
 export interface Roster {
   seats: SeatConfig[];
@@ -93,6 +94,7 @@ export function parseRoster(text: string, source: string): SeatConfig[] {
       env: optStrMap(s.env, `${source}: seats[${i}].env`),
       model: typeof s.model === "string" ? s.model : undefined,
       profile: parseProfile(s.profile, `${source}: seats[${i}].profile`),
+      skillPins: s.skillPins === undefined ? undefined : parseSkillPins(s.skillPins, `${source}: seats[${i}].skillPins`),
       role: typeof s.role === "string" ? s.role : undefined,
       prompt: typeof s.prompt === "string" ? s.prompt : undefined,
       promptFile: typeof s.promptFile === "string" ? s.promptFile : undefined,
@@ -118,6 +120,7 @@ export function parseRoster(text: string, source: string): SeatConfig[] {
  *   grok = "critic"
  */
 export interface RoomFile extends ProfileSettings {
+  skillPins?: SkillPins;
   seats?: string[];
   modes?: Record<string, string>;
   roles?: Record<string, string>;
@@ -135,6 +138,7 @@ export function loadRoomFile(path: string): RoomFile {
     throw new ConfigError(`${path}: ${(err as Error).message}`);
   }
   const out: RoomFile = readProfiles(doc, path);
+  out.skillPins = readSkillPins(doc.skillPins, path);
   out.seats = optStrArray(doc.seats, `${path}: seats`);
   out.modes = optStrMap(doc.modes, `${path}: modes`);
   out.roles = optStrMap(doc.roles, `${path}: roles`);
@@ -160,6 +164,7 @@ export function applyRoomFile(seats: SeatConfig[], room: RoomFile): SeatConfig[]
     mode: room.modes?.[s.name] ?? s.mode,
     role: room.roles?.[s.name] ?? s.role,
     profile: profileFor(room, s.name) ?? s.profile,
+    skillPins: defaultSkillPins(s, room),
     allow: [...(s.allow ?? []), ...(room.policy?.[s.name]?.allow ?? [])],
     ask: [...(s.ask ?? []), ...(room.policy?.[s.name]?.ask ?? [])],
     deny: [...(s.deny ?? []), ...(room.policy?.[s.name]?.deny ?? [])],
@@ -180,6 +185,38 @@ export function pickSeats(roster: Roster, names: string[]): SeatConfig[] {
 }
 
 export class ConfigError extends Error {}
+
+export function parseSkillPins(value: unknown, what: string): string[] {
+  if (!Array.isArray(value) || !value.every(validSkillPin))
+    throw new ConfigError(`${what} needs skill names, IDs or topic:paths such as topic:engineering/testing`);
+  const pins = [...new Set(value)];
+  if (pins.length > MAX_SKILL_PINS) throw new ConfigError(`${what} accepts up to ${MAX_SKILL_PINS} pins per seat`);
+  return pins;
+}
+
+export function readSkillPins(value: unknown, source: string): SkillPins | undefined {
+  if (value === undefined) return;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ConfigError(`${source}: skillPins must be a table`);
+  return Object.fromEntries(Object.entries(value).map(([seat, pins]) => {
+    validateSeatName(seat, source);
+    return [seat, parseSkillPins(pins, `${source}: skillPins.${seat}`)];
+  }));
+}
+
+/** The first flag for a seat replaces inherited choices. Repeating it adds pins.
+ * An empty value explicitly clears that seat, including on resume. */
+export function skillPinOverrides(seats: SeatConfig[], flags: string[] = [], room: RoomFile = {}): SkillPins {
+  const cli = new Map<string, string[]>();
+  for (const flag of flags) {
+    const eq = flag.indexOf("=");
+    if (eq < 1) throw new ConfigError("--pin-skill takes seat=name or seat=topic:path");
+    const seat = flag.slice(0, eq), pin = flag.slice(eq + 1);
+    if (!seats.some(s => s.name === seat)) throw new ConfigError(`--pin-skill: no seat "${seat}" in this room`);
+    cli.set(seat, pin ? parseSkillPins([...(cli.get(seat) ?? []), pin], `--pin-skill ${seat}`) : []);
+  }
+  const file = Object.entries(room.skillPins ?? {}).filter(([name]) => seats.some(s => s.name === name));
+  return Object.fromEntries([...file, ...cli]);
+}
 
 function parseProfile(value: unknown, what: string): StartupProfile | undefined {
   if (value === undefined) return;

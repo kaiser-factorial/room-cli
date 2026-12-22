@@ -326,6 +326,53 @@ describe("room MCP tools", () => {
     await room.stop();
   });
 
+  it("keeps shortcuts seat-specific across restarts, retains full access and never preloads skill bodies", async () => {
+    const cwd = tmp(), ui = makeUI();
+    const skills = ["piano", "stick"].map((name, i) => {
+      const dir = tmp();
+      writeFileSync(join(dir, "SKILL.md"), "hidden-" + name);
+      return { name, dir, description: "sample", harness: "shared", category: i ? "game/input" : "game/audio" };
+    });
+    const seats = ["one", "two"].map(name => ({ name, adapter: "acp" as const, command: "test", skillPins: ["stick"] }));
+    const fakes = new Map<string, ToolSeat>();
+    const open = async (skillPinOverrides?: Record<string, string[]>) => {
+      const room = await Room.open({ name: "pins", cwd, seats, ui, human: "Operator", git: false, skills, skillPinOverrides,
+        makeSeat: c => { const seat = new ToolSeat(c, ["ok"]); fakes.set(c.name, seat); return seat; } });
+      await room.start();
+      return room;
+    };
+    const call = async (seat: string, tool: string, args: object = {}) => (await rpc(fakes.get(seat)!.endpoint!.url,
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } })).body.result;
+    let room = await open({ one: ["topic:game", "piano", "missing"] });
+    try {
+      await room.say("@one @two hello");
+      const first = fakes.get("one")!.prompts[0], second = fakes.get("two")!.prompts[0];
+      expect(first).toContain("Pinned topic (path) · game");
+      expect(first).toContain("Pinned skill (name) · piano");
+      expect(first).not.toMatch(/hidden-|stick|missing|sample/);
+      expect(second).toContain("Pinned skill (name) · stick");
+      expect(second).not.toMatch(/hidden-|piano|sample/);
+      expect(ui.lines.join("\n")).toContain("skipped: missing");
+      const root = (await call("one", "skills", { seat: "two" })).content[0].text;
+      expect(root).toContain("Pinned skill (name) · piano");
+      expect(root).not.toContain("stick");
+      const map = (await call("one", "skills", { summary: true, path: "game" })).content[0].text;
+      expect(map).toMatch(/game\/audio .*contains your pinned skill/);
+      expect(map).not.toMatch(/piano|stick|game\/input .*pinned/);
+      expect((await call("one", "skills", { summary: "true" })).isError).toBe(true);
+      const other = (await call("one", "skill", { name: "stick" })).content[0].text;
+      expect(other).toContain("hidden-stick");
+      expect(other).not.toContain(skills[1].dir);
+      expect((await call("one", "skill", { name: "stick", details: true })).content[0].text).toContain(skills[1].dir);
+    } finally { await room.stop(); }
+    room = await open();
+    try { expect(room.configOf("one").skillPins).toEqual(["topic:game", "piano", "missing"]); }
+    finally { await room.stop(); }
+    room = await open({ one: [] });
+    try { expect(room.configOf("one").skillPins).toEqual([]); expect(seats[0].skillPins).toEqual(["stick"]); }
+    finally { await room.stop(); }
+  });
+
   it("source-selects colliding skills over MCP and exposes marketplace search without activation", async () => {
     const home=tmp(),cwd=tmp(),config=tmp();
     for (const [h,body] of [["claude","Claude PDF"],["hermes","Hermes PDF"]]) {

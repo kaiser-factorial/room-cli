@@ -11,12 +11,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse, stringify } from "smol-toml";
 import type { WakeMode } from "./coordination/wake.js";
-import { ConfigError, readProfiles } from "./config.js";
+import { ConfigError, readProfiles, readSkillPins } from "./config.js";
+import type { SkillPins } from "./skill-pins.js";
 import { validTopic } from "./skill-tree.js";
 import type { ProfileSettings } from "./profiles.js";
 import type { ClaudeStartup } from "./seat/claude-startup.js";
 
 export interface Settings extends ProfileSettings {
+  skillPins?: SkillPins;
   /** Per-launch defaults for Claude seats managed by Room on this machine. */
   claudeStartup?: ClaudeStartup;
   /** Your name in the transcript. */
@@ -86,6 +88,7 @@ function readSettings(path: string): Settings {
   }
   return {
     ...readProfiles(doc, path),
+    skillPins: readSkillPins(doc.skillPins, path),
     skillCategories: map(categories),
     claudeStartup: readClaudeStartup(doc.claudeStartup, path),
     human: str(doc.human),

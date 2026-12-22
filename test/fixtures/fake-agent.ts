@@ -255,7 +255,7 @@ async function runPrompt(sessionId: string, text: string, cx: Cx, signal: AbortS
         if (!allowed) {
           const res = await cx.request(acp.methods.client.session.requestPermission, {
             sessionId,
-            toolCall: { ...call, status: "pending" },
+            toolCall: { ...call, title: flag("--untitled-permission") ? undefined : call.title, status: "pending" },
             options: [
               { optionId: "allow", name: "Allow", kind: "allow_once" },
               { optionId: "always", name: "Always allow", kind: "allow_always" },

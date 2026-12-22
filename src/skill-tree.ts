@@ -47,9 +47,56 @@ export function topicSummary(skills: Skill[]): string {
   return shown.join(", ") + (shown.length < topics.length ? " …" : "");
 }
 
-export type SkillRow = { path: string; count: number; single?: Skill } | { skill: Skill };
+// Short explanations for the built-in taxonomy. Custom branches describe
+// themselves using only their live, filtered children. No skill files are read.
+const guides = new Map(Object.entries({
+  engineering: "Build, test, secure and ship software",
+  "engineering/security": "Review access, credentials, permissions and privacy",
+  "engineering/testing": "Check behavior, reproduce bugs and verify fixes",
+  "engineering/release": "Manage Git, CI and deployments",
+  "engineering/apps": "Build apps and integrate APIs",
+  "engineering/code": "Implement and maintain code",
+  design: "Design interfaces and create media",
+  "design/interface": "Layout, components, interaction and accessibility",
+  "design/media": "Images, sound, video and animation",
+  data: "Analyze data and work with models",
+  "data/analysis": "Query, analyze and visualize datasets",
+  "data/models": "Train and evaluate models",
+  research: "Find sources and investigate scientific questions",
+  "research/science": "Explore scientific methods and databases",
+  "research/sources": "Find literature, verify sources and manage citations",
+  writing: "Write content and prepare files",
+  "writing/files": "Work with documents, PDFs, slides and spreadsheets",
+  "writing/content": "Draft, edit and structure written material",
+  tools: "Use agent, browser and workspace integrations",
+  "tools/agents": "Coordinate agents, skills and MCP connections",
+  "tools/browser": "Browse and interact with web pages",
+  "tools/workspace": "Organize messages, meetings and project work",
+  other: "Skills outside the named topics",
+}));
 
-export function skillBranch(all: Skill[], filter: SkillFilter = {}, expandUpTo = 0): { rows: SkillRow[]; count: number } {
+function guide(path: string, group: Skill[]): string {
+  const children = [...new Set(group.map(s => topicOf(s).slice(path.length + 1).split("/")[0]).filter(Boolean))].sort();
+  const list = (names: string[]) => names.slice(0, 4).join(", ").slice(0, 80) + (names.length > 4 ? " …" : "");
+  const blurb = guides.get(path);
+  if (children.length) return blurb ?? `Includes ${list(children)}`;
+  if (blurb) return blurb;
+  const descriptions = [...new Set(group.map(s => plain(s.description)).filter(Boolean))];
+  if (descriptions.length) {
+    const text = descriptions.slice(0, 2).join(" · ");
+    return text.length > 80 ? text.slice(0, 79) + "…" : text;
+  }
+  const sources = [...new Set(group.flatMap(originsOf).map(o => plain(o.harness)))].sort();
+  return `${path.split("/").at(-1)!.replaceAll("-", " ")} skills from ${list(sources)}`;
+}
+
+export type SkillRow = { path: string; count: number; summary: string; pinned?: boolean; single?: Skill } | { skill: Skill };
+
+export function skillBranch(all: Skill[], filter: SkillFilter = {}, options: {
+  expandUpTo?: number; overview?: boolean; keepFolders?: boolean; pinned?: ReadonlyMap<string, string>;
+} = {}): {
+  rows: SkillRow[]; count: number; summary?: string;
+} {
   const path = filter.path ?? "";
   if (path && !validTopic(path)) throw new Error("Use a listed topic path, e.g. engineering/testing.");
   const prefix = path ? path + "/" : "";
@@ -58,8 +105,14 @@ export function skillBranch(all: Skill[], filter: SkillFilter = {}, expandUpTo =
   const count = hits.length;
   // A search jumps straight to results in this subtree. Avoid a pointless
   // sequence of single choices when every skill belongs to the same topic.
-  if (filter.query?.trim() || (path && count <= expandUpTo) || hits.every(hit => hit.topic === hits[0].topic))
-    return { count, rows: hits.map(({ skill }) => ({ skill })) };
+  // Custom leaves derive their overview from descriptions already shown in a
+  // normal listing. Avoid repeating those descriptions above the same rows.
+  const needsGuide = options.overview || guides.has(path) || hits.some(hit => hit.topic !== path);
+  const summary = path && count && needsGuide ? guide(path, hits.map(h => h.skill)) : undefined;
+  const smallBranch = path && count <= (options.expandUpTo ?? 0);
+  const singleTopic = !options.keepFolders && hits.every(hit => hit.topic === hits[0].topic);
+  if (!options.overview && (filter.query?.trim() || smallBranch || singleTopic))
+    return { count, summary, rows: hits.map(({ skill }) => ({ skill })) };
 
   const groups = new Map<string, Skill[]>();
   const leaves: SkillRow[] = [];
@@ -74,9 +127,10 @@ export function skillBranch(all: Skill[], filter: SkillFilter = {}, expandUpTo =
   }
   const folders = [...groups.keys()].sort().map(path => {
     const group = groups.get(path)!;
-    return { path, count: group.length, single: group.length === 1 ? group[0] : undefined };
+    const pinned = !!options.pinned?.size && group.some(s => options.pinned?.has(s.id ?? s.name));
+    return { path, count: group.length, summary: guide(path, group), pinned, single: !options.overview && group.length === 1 ? group[0] : undefined };
   });
-  return { count, rows: [...folders, ...leaves] };
+  return { count, summary, rows: options.overview ? folders : [...folders, ...leaves] };
 }
 
 export function parentTopic(path: string): string {
@@ -93,22 +147,32 @@ export function resolveTopicSkill(all: Skill[], name: string, source?: string): 
 }
 
 /** Small, paged tool responses. Never read a skill body or import a package. */
-export function describeSkills(all: Skill[], filter: SkillFilter & { details?: boolean } = {}): string {
+export function describeSkills(all: Skill[], filter: SkillFilter & { details?: boolean; summary?: boolean } = {}, pinned?: ReadonlyMap<string, string>): string {
   if (!all.length) return "No skills are shared in this room.";
   // Once a seat follows a topic, show everything that fits on one page.
   // The interactive pickers still navigate one folder at a time.
   const pageSize = 8;
-  const { rows, count } = skillBranch(all, filter, pageSize);
+  const { rows, count, summary } = skillBranch(all, filter, { expandUpTo: pageSize, overview: filter.summary, pinned });
   if (!count) return "No matching skills. Omit path for all topics or try a shorter query.";
   const start = filter.offset ?? 0;
-  if (!Number.isSafeInteger(start) || start < 0 || start >= rows.length)
-    throw new Error(`Use an offset from 0 to ${rows.length - 1}.`);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= Math.max(1, rows.length))
+    throw new Error(`Use an offset from 0 to ${Math.max(0, rows.length - 1)}.`);
   const page = rows.slice(start, start + pageSize);
   const end = start + page.length;
-  const lines = [`${count} of ${all.length} active skills · ${filter.path || "all topics"} · ${start + 1}–${end} of ${rows.length} entries`];
+  const lines = [`${count} of ${all.length} active skills in Room · ${filter.path || "all topics"}` +
+    (rows.length && (!filter.summary || rows.length > pageSize) ? ` · ${start + 1}–${end} of ${rows.length} entries` : "")];
+  if (summary) lines.push(summary);
+  if (filter.summary) {
+    const direct = count - rows.reduce((sum, row) => sum + ("path" in row ? row.count : 0), 0);
+    if (direct && rows.length) lines.push(`${direct} directly in this topic.`);
+    for (const row of page)
+      if ("path" in row) lines.push(`${row.path} (${row.count}) · ${row.summary}${row.pinned ? " · contains your pinned skill" : ""}`);
+    if (end < rows.length) lines.push(`Next page · repeat with offset=${end}`);
+    return lines.join("\n");
+  }
   for (const row of page) {
     const s = "skill" in row ? row.skill : filter.path && row.single;
-    if ("path" in row && !s) lines.push(`- ${row.count} · skills({"path":"${row.path}"})`);
+    if ("path" in row && !s) lines.push(`- ${row.count} · skills({"path":"${row.path}"}) · ${row.summary}`);
     if (s) {
       // Names must be unique across the whole library, not only this page.
       const unique = !all.some(other => other !== s && (other.id === s.name || nameMatches(other, s.name)));

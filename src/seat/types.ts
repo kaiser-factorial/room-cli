@@ -8,6 +8,8 @@ import type { StartupProfile } from "../profiles.js";
 export interface SeatConfig {
   /** Startup context, independent of role, mode and tool permission policy. */
   profile?: StartupProfile;
+  /** Preferred topic paths and skill selectors, independent of tool access. */
+  skillPins?: string[];
   /** Display name, also the address used in `@name`. */
   name: string;
   /** Transport. `acp` spawns an ACP agent over stdio; `cli` is the per-turn fallback (phase 2). */
@@ -86,6 +88,8 @@ export interface PermissionRequestView {
   sessionId: string;
   toolCallId: string;
   title: string;
+  /** A correlated ACP call title for display only. Never used to match policy. */
+  displayTitle?: string;
   kind?: string;
   options: PermissionOptionView[];
   /** The proposed change, when the agent sends it with the request. */

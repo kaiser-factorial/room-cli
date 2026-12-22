@@ -544,7 +544,7 @@ export async function runRepl(room: Room, lines: LineSource, ui: ReplUI): Promis
       ui.show(arg);
       continue;
     }
-    if (cmd === "/skills" && lines.terminal) {
+    if (cmd === "/skills" && lines.terminal && !text.split(/\s+/).includes("--summary")) {
       await browseSkillsInRepl(room, text, (prompt) => lines.ask(prompt), (line) => out.write(sanitizeForTerminal(line) + "\n"));
       continue;
     }

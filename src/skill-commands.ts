@@ -9,14 +9,19 @@ export function parseSkillArguments(args: string[]): {
   filter: SkillFilter;
   source?: string;
   refresh: boolean;
+  summary: boolean;
   sources: boolean;
 } {
   const rest: string[] = [];
   const filter: SkillFilter = {};
   let source: string | undefined;
-  let refresh = false, sources = false;
+  let refresh = false, sources = false, summary = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === "--summary") {
+      summary = true;
+      continue;
+    }
     if (a === "--refresh") {
       refresh = true;
       continue;
@@ -50,7 +55,7 @@ export function parseSkillArguments(args: string[]): {
     else
       rest.push(a.replace(/^['"]|['"]$/g, ""));
   }
-  return { rest, filter, source, refresh, sources };
+  return { rest, filter, source, refresh, sources, summary };
 }
 export function printSkills(all: Skill[], matches: Skill[], active: Skill[], out: CommandOutput, offset = 0): void {
   const shown = matches.slice(offset, offset + 20);
@@ -68,6 +73,7 @@ export function printSkills(all: Skill[], matches: Skill[], active: Skill[], out
 export async function runSkillCommand(room: Room, cmd: string, args: string[], out: CommandOutput): Promise<void> {
   try {
     const a = parseSkillArguments(args), lib = room.skillLibrary;
+    if (a.summary && cmd !== "/skills") throw new Error("--summary is for /skills only");
     if (a.filter.path && cmd !== "/skills") throw new Error("--path is for /skills only");
     if (cmd === "/skill-market") {
       if (a.refresh)
@@ -140,11 +146,12 @@ export async function runSkillCommand(room: Room, cmd: string, args: string[], o
         out(line);
     }
     else {
-      const { rows, count } = skillBranch(lib.active, { ...a.filter, query: a.rest.join(" ") });
+      const { rows, count, summary } = skillBranch(lib.active, { ...a.filter, query: a.rest.join(" ") }, { overview: a.summary });
       const offset = a.filter.offset ?? 0;
       out(`${count} active skill${count === 1 ? "" : "s"} · ${a.filter.path ?? "all topics"}`);
+      if (summary) out(summary);
       for (const row of rows.slice(offset, offset + 8)) {
-        if ("path" in row) out(`/skills --path ${row.path} (${row.count})`);
+        if ("path" in row) out(`/skills --path ${row.path} (${row.count}) · ${row.summary}`);
         else out(`${skillLabel(row.skill, lib.active)} · ${row.skill.description.slice(0, 100)} · /skill ${row.skill.id ?? row.skill.name}`);
       }
       if (offset + 8 < rows.length) out(`More results · repeat with --offset ${offset + 8}`);

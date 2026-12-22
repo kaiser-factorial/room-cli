@@ -75,6 +75,7 @@ export class AcpSeat implements Seat {
   private caps?: acp.InitializeResponse["agentCapabilities"];
   private claudeAdapter = false;
   private readonly updates = new Chan<acp.SessionNotification>();
+  private readonly pendingTitles = new Map<string, string>();
   private stderr = "";
   /** Ends the reader of the turn before this one. */
   private supersede?: () => void;
@@ -122,6 +123,13 @@ export class AcpSeat implements Seat {
       .onRequest(acp.methods.client.session.requestPermission, (ctx) => this.onPermission(ctx.params))
       .onNotification(acp.methods.client.session.update, (ctx) => {
         if (this.sid && ctx.params.sessionId !== this.sid) return;
+        // Some ACP clients send the permission request with only a call ID.
+        // Capture the title on the wire, before the UI drains queued updates.
+        const update = ctx.params.update;
+        if (this.sid && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
+          if (update.status === "completed" || update.status === "failed") this.pendingTitles.delete(update.toolCallId);
+          else if (update.title) this.pendingTitles.set(update.toolCallId, update.title);
+        }
         // Context use and commands are state, not part of a turn: kept whenever they come.
         const u = ctx.params.update as { sessionUpdate: string; used?: number; size?: number; availableCommands?: Array<{ name: string; description?: string }> };
         if (u.sessionUpdate === "usage_update" && typeof u.used === "number" && typeof u.size === "number") this.usage = { used: u.used, size: u.size };
@@ -196,7 +204,7 @@ export class AcpSeat implements Seat {
     const res = await this.agent().request(acp.methods.agent.session.new, this.sessionOptions(cwd));
     this.newSessionResponse = res;
     this.sid = res.sessionId;
-    this.updates.clear();
+    this.clearUpdates();
     return res.sessionId;
   }
 
@@ -221,11 +229,11 @@ export class AcpSeat implements Seat {
       // Its modes as it resumed, so the room can put it back in the asking one.
       this.newSessionResponse = { sessionId, modes: res?.modes ?? null, configOptions: res?.configOptions ?? null } as acp.NewSessionResponse;
       this.sid = sessionId;
-      this.updates.clear();
+      this.clearUpdates();
       return true;
     } catch {
       this.sid = undefined;
-      this.updates.clear();
+      this.clearUpdates();
       return false;
     }
   }
@@ -255,7 +263,7 @@ export class AcpSeat implements Seat {
       };
       this.newSessionResponse = { sessionId: res.sessionId, modes: res.modes ?? null, configOptions: res.configOptions ?? null } as acp.NewSessionResponse;
       this.sid = res.sessionId;
-      this.updates.clear();
+      this.clearUpdates();
       return res.sessionId;
     } catch {
       return undefined;
@@ -324,7 +332,7 @@ export class AcpSeat implements Seat {
     this.supersede?.();
     let superseded = false;
     const replaced = new Promise<void>((r) => (this.supersede = () => ((superseded = true), r())));
-    this.updates.clear();
+    this.clearUpdates();
     let finished: { stopReason: string } | { error: Error } | undefined;
     const done = this.agent()
       .request(acp.methods.agent.session.prompt, { sessionId: sid, prompt: [{ type: "text", text }] })
@@ -426,12 +434,18 @@ export class AcpSeat implements Seat {
     return this.stderr;
   }
 
+  private clearUpdates(): void {
+    this.updates.clear();
+    this.pendingTitles.clear();
+  }
+
   private async onPermission(params: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
     const view: PermissionRequestView = {
       seat: this.name,
       sessionId: params.sessionId,
       toolCallId: params.toolCall.toolCallId,
       title: params.toolCall.title ?? "(untitled tool call)",
+      displayTitle: params.sessionId === this.sid && !params.toolCall.title ? this.pendingTitles.get(params.toolCall.toolCallId) : undefined,
       kind: params.toolCall.kind ?? undefined,
       options: params.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
       content: toolContent(params.toolCall.content),

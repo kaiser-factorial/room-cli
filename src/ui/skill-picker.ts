@@ -24,13 +24,14 @@ export async function browseSkillsInRepl(room: Room, text: string, ask: (prompt:
   const trail: number[] = [];
 
   for (;;) {
-    const { rows: matches, count } = skillBranch(all, { ...parsed.filter, path, query });
+    const { rows: matches, count, summary } = skillBranch(all, { ...parsed.filter, path, query });
     offset = matches.length ? Math.min(Math.floor(offset / LIST_ROWS) * LIST_ROWS, Math.floor((matches.length - 1) / LIST_ROWS) * LIST_ROWS) : 0;
     const shown = matches.slice(offset, offset + LIST_ROWS);
     write(`${count} active skill${count === 1 ? "" : "s"}${path ? ` · ${path}` : ""}${query ? ` matching "${query}"` : ""} · ${shown.length ? `${offset + 1}–${offset + shown.length} shown` : "none shown"}.`);
+    if (summary) write(summary);
     for (const [index, row] of shown.entries()) {
       if ("path" in row) {
-        write(`${index + 1}. ${row.path}/ · ${row.count} skill${row.count === 1 ? "" : "s"}`);
+        write(`${index + 1}. ${row.path}/ · ${row.count} skill${row.count === 1 ? "" : "s"} · ${row.summary}`);
         continue;
       }
       const { skill } = row;
